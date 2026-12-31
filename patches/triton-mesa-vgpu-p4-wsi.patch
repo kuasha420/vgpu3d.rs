@@ -1,0 +1,691 @@
+diff --git a/src/virtio/neptune/triton/triton.h b/src/virtio/neptune/triton/triton.h
+index a997d05..07c772c 100644
+--- a/src/virtio/neptune/triton/triton.h
++++ b/src/virtio/neptune/triton/triton.h
+@@ -349,6 +349,11 @@ typedef struct TRITON_RESOURCE {
+     /* TRUE when the resource is shared (creator) or opened (consumer). */
+     BOOL                   IsShared;
+ 
++    /* vgpu: KMT share handle of the host texture backing a shared resource
++     * (the handle IDXGIResource::GetSharedHandle returns for the DXVK texture
++     * in this process, or 0).  Handed to the Vulkan WSI shared present path. */
++    HANDLE                 hVgpuSharedHandle;
++
+     /* Consumer-side import rig: WDDM handles of the transport-device
+      * TYPE_IMPORT allocation that keeps the blob attached to this
+      * process's transport context (0 when not a consumer). */
+diff --git a/src/virtio/neptune/triton/tritonResource.c b/src/virtio/neptune/triton/tritonResource.c
+index b8efcbe..4848bd2 100644
+--- a/src/virtio/neptune/triton/tritonResource.c
++++ b/src/virtio/neptune/triton/tritonResource.c
+@@ -117,6 +117,74 @@ tritonBuildInitData(const D3D11DDIARG_CREATERESOURCE *a, BOOL *pOom)
+     return p;
+ }
+ 
++/* vgpu: recent windowed swapchain back buffers (BIND_PRESENT, non-primary,
++ * created as directly shared linear textures).  The Vulkan WSI creates its
++ * D3D11 flip swapchain inside the same process and needs each back buffer's
++ * KMT share handle to import the back buffer memory into its Vulkan swapchain
++ * images; the runtime's IDXGIResource::GetSharedHandle refuses swapchain back
++ * buffers, so the UMD records the handle here and the WSI fetches it through
++ * the exported vgpu_wsi_take_backbuffers() wrapper (Rust cdylib entry). */
++#define VGPU_BB_RING 32
++typedef struct VGPU_BB_ENTRY {
++    UINT   width;
++    UINT   height;
++    UINT   format;
++    HANDLE handle;
++} VGPU_BB_ENTRY;
++
++static VGPU_BB_ENTRY g_vgpu_bb[VGPU_BB_RING];
++static UINT g_vgpu_bb_count;
++static SRWLOCK g_vgpu_bb_lock = SRWLOCK_INIT;
++
++static void
++vgpuBackbufferHandlesPush(UINT width, UINT height, UINT format, HANDLE handle)
++{
++    if (!handle || handle == INVALID_HANDLE_VALUE || !width || !height)
++        return;
++    AcquireSRWLockExclusive(&g_vgpu_bb_lock);
++    UINT idx = g_vgpu_bb_count % VGPU_BB_RING;
++    g_vgpu_bb[idx].width  = width;
++    g_vgpu_bb[idx].height = height;
++    g_vgpu_bb[idx].format = format;
++    g_vgpu_bb[idx].handle = handle;
++    g_vgpu_bb_count++;
++    ReleaseSRWLockExclusive(&g_vgpu_bb_lock);
++}
++
++/* Hand the `count` most recent recorded back-buffer handles matching
++ * (width, height, format) to the caller, in creation order, and consume them
++ * so the next swapchain cannot pick up stale entries. */
++BOOL
++tritonVgpuTakeBackbuffers(UINT width, UINT height, UINT format, UINT count, HANDLE *out)
++{
++    if (!out || count == 0 || count > VGPU_BB_RING)
++        return FALSE;
++    BOOL ok = FALSE;
++    AcquireSRWLockExclusive(&g_vgpu_bb_lock);
++    UINT total = g_vgpu_bb_count < VGPU_BB_RING ? g_vgpu_bb_count : VGPU_BB_RING;
++    UINT found = 0;
++    UINT picked[VGPU_BB_RING];
++    UINT dst = count;
++    for (UINT i = 0; i < total && dst > 0; i++) {
++        UINT idx = (g_vgpu_bb_count - 1 - i) % VGPU_BB_RING;
++        VGPU_BB_ENTRY *e = &g_vgpu_bb[idx];
++        if (e->handle && e->width == width && e->height == height &&
++            e->format == format) {
++            picked[--dst] = idx;
++            found++;
++        }
++    }
++    if (found == count) {
++        for (UINT i = 0; i < count; i++) {
++            out[i] = g_vgpu_bb[picked[i]].handle;
++            g_vgpu_bb[picked[i]].handle = NULL; /* consume */
++        }
++        ok = TRUE;
++    }
++    ReleaseSRWLockExclusive(&g_vgpu_bb_lock);
++    return ok;
++}
++
+ /* Exporter side of the shared/presentable texture plumbing.  The host
+  * texture r->pResource was created with exportable (dmabuf) storage; stage
+  * its export as this context's pending blob and create the shared KM
+@@ -157,6 +225,10 @@ tritonRegisterSharedBlob(PTRITON_DEVICE pD, PTRITON_RESOURCE r,
+     if (!tritonKmFillSharedExchange(&ax, pTex, &d, primary))
+         return FALSE;
+ 
++    /* vgpu: remember the host texture's KMT share handle (the exporter's
++     * D3DKMT handle carried in OptionsShared.modifier by the bridge). */
++    r->hVgpuSharedHandle = (HANDLE)(uintptr_t)ax.OptionsShared.modifier;
++
+     D3DDDI_ALLOCATIONINFO2 ai;
+     memset(&ai, 0, sizeof(ai));
+     ai.pPrivateDriverData    = &ax;
+@@ -234,6 +306,7 @@ tritonCreateResource(D3D10DDI_HDEVICE hDevice,
+     r->hKMAllocation    = 0;
+     r->hKMAllocResource = NULL;
+     r->IsShared         = FALSE;
++    r->hVgpuSharedHandle = NULL;
+     r->hImportAlloc     = 0;
+     r->hImportResKmt    = 0;
+ 
+@@ -524,6 +597,11 @@ tritonCreateResource(D3D10DDI_HDEVICE hDevice,
+         if (!tritonRegisterSharedBlob(pD, r, r->pResource, (UINT)usage, bind,
+                                       cpuAccess, misc, r->Format, FALSE))
+             TR_LOG("shared: registration failed; texture stays process-local");
++        else if (r->IsShared && r->hVgpuSharedHandle &&
++                 r->pPresentCompanion == NULL && !r->IsPresentable &&
++                 (pArgs->BindFlags & D3D10_DDI_BIND_PRESENT) != 0)
++            vgpuBackbufferHandlesPush(r->Width, r->Height, (UINT)r->Format,
++                                      r->hVgpuSharedHandle);
+     } else if (needCompanion) {
+         D3D11_TEXTURE2D_DESC cd = {};
+         cd.Width            = r->Width;
+diff --git a/src/vulkan/wsi/wsi_common.c b/src/vulkan/wsi/wsi_common.c
+index 1a43a7e..7fac98b 100644
+--- a/src/vulkan/wsi/wsi_common.c
++++ b/src/vulkan/wsi/wsi_common.c
+@@ -418,6 +418,9 @@ get_blit_type(const struct wsi_device *wsi,
+          container_of(params, const struct wsi_dxgi_image_params, base);
+       return wsi_dxgi_image_needs_blit(wsi, dxgi_params, device);
+    }
++   case WSI_IMAGE_TYPE_WIN32_SHARED:
++      /* vgpu: the image is the present source itself; no blit */
++      return WSI_SWAPCHAIN_NO_BLIT;
+ #endif
+ #if defined(VK_USE_PLATFORM_METAL_EXT)
+    case WSI_IMAGE_TYPE_METAL: {
+@@ -467,6 +470,11 @@ configure_image(const struct wsi_swapchain *chain,
+          container_of(params, const struct wsi_dxgi_image_params, base);
+       return wsi_dxgi_configure_image(chain, pCreateInfo, dxgi_params, info);
+    }
++   case WSI_IMAGE_TYPE_WIN32_SHARED: {
++      const struct wsi_win32_shared_image_params *shared_params =
++         container_of(params, const struct wsi_win32_shared_image_params, base);
++      return wsi_win32_shared_configure_image(chain, pCreateInfo, shared_params, info);
++   }
+ #endif
+ #if defined(VK_USE_PLATFORM_METAL_EXT)
+    case WSI_IMAGE_TYPE_METAL: {
+@@ -1821,6 +1829,8 @@ wsi_GetSwapchainImagesKHR(VkDevice device,
+ {
+    MESA_TRACE_FUNC();
+    VK_FROM_HANDLE(wsi_swapchain, swapchain, _swapchain);
++   if (!swapchain || !pSwapchainImageCount)
++      return VK_ERROR_INITIALIZATION_FAILED;
+    VK_OUTARRAY_MAKE_TYPED(VkImage, images, pSwapchainImages, pSwapchainImageCount);
+ 
+    for (uint32_t i = 0; i < swapchain->image_count; i++) {
+diff --git a/src/vulkan/wsi/wsi_common_private.h b/src/vulkan/wsi/wsi_common_private.h
+index 0b90eac..0b8ade5 100644
+--- a/src/vulkan/wsi/wsi_common_private.h
++++ b/src/vulkan/wsi/wsi_common_private.h
+@@ -49,6 +49,9 @@ enum wsi_image_type {
+    WSI_IMAGE_TYPE_DRM,
+    WSI_IMAGE_TYPE_DXGI,
+    WSI_IMAGE_TYPE_METAL,
++   /* vgpu: Vulkan swapchain image backed by a shared D3D11 swapchain back
++    * buffer (imported KMT handle), presented with no CPU round trip. */
++   WSI_IMAGE_TYPE_WIN32_SHARED,
+ };
+ 
+ struct wsi_base_image_params {
+@@ -78,6 +81,10 @@ struct wsi_dxgi_image_params {
+    bool storage_image;
+ };
+ 
++struct wsi_win32_shared_image_params {
++   struct wsi_base_image_params base;
++};
++
+ typedef uint32_t (*wsi_memory_type_select_cb)(const struct wsi_device *wsi,
+                                               uint32_t type_bits);
+ 
+@@ -391,6 +398,12 @@ wsi_dxgi_configure_image(const struct wsi_swapchain *chain,
+                          const struct wsi_dxgi_image_params *params,
+                          struct wsi_image_info *info);
+ 
++VkResult
++wsi_win32_shared_configure_image(const struct wsi_swapchain *chain,
++                                 const VkSwapchainCreateInfoKHR *pCreateInfo,
++                                 const struct wsi_win32_shared_image_params *params,
++                                 struct wsi_image_info *info);
++
+ bool
+ wsi_cpu_image_needs_buffer_blit(const struct wsi_device *wsi,
+                                 const struct wsi_cpu_image_params *params);
+diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win32.cpp
+index 20ce630..1e5c6c1 100644
+--- a/src/vulkan/wsi/wsi_common_win32.cpp
++++ b/src/vulkan/wsi/wsi_common_win32.cpp
+@@ -133,6 +133,12 @@ struct wsi_win32_swapchain {
+       /* cached copy of the frame, see wsi_win32_queue_present_d3d11 */
+       void *staging;
+       size_t staging_size;
++      /* vgpu P4: Vulkan images import the swapchain back buffers; present is
++       * a plain DXGI Present (no UpdateSubresource / CPU round trip). */
++      bool shared_images;
++      HANDLE shared_handles[16]; /* KMT handles of the back buffers */
++      uint32_t buffer_count;   /* DXGI back buffers, == Vulkan images */
++      uint32_t current_index;  /* the back buffer DXGI Present will flip */
+    } d3d11;
+    struct wsi_win32_image     images[0];
+ };
+@@ -571,7 +577,7 @@ wsi_win32_image_init(VkDevice device_h,
+    chain->wnd = win32_surface->hwnd;
+    image->chain = chain;
+ 
+-   if (chain->dxgi)
++   if (chain->dxgi || chain->d3d11.shared_images)
+       return VK_SUCCESS;
+ 
+    chain->chain_dc = GetDC(chain->wnd);
+@@ -624,6 +630,156 @@ wsi_win32_sw_dxgi_enabled(void)
+    return true;
+ }
+ 
++/* vgpu P4: share the D3D11 flip swapchain's back buffers with the Vulkan
++ * swapchain images (default on; VGPU_WSI_SHARED=0 or HKLM\SOFTWARE\vgpu
++ * WsiShared=0 falls back to the CPU image + UpdateSubresource path).
++ */
++static bool
++wsi_win32_sw_shared_enabled(void)
++{
++   const char *env = getenv("VGPU_WSI_SHARED");
++   if (env && *env)
++      return env[0] != '0';
++
++   DWORD value = 0, size = sizeof(value);
++   if (RegGetValueA(HKEY_LOCAL_MACHINE, "SOFTWARE\\vgpu", "WsiShared",
++                    RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY, NULL, &value,
++                    &size) == ERROR_SUCCESS)
++      return value != 0;
++
++   return true;
++}
++
++/* vgpu P4: the flip swapchain's back buffers are plain DXGI buffers, so the
++ * runtime refuses IDXGIResource::GetSharedHandle on them.  Triton's D3D11
++ * UMD (the same adapter's UMD, loaded into this process by the system D3D11
++ * runtime) creates each back buffer as an exportable KMT-shared texture and
++ * records its KMT share handle; fetch the handles of the swapchain just
++ * created from it. */
++static bool
++wsi_win32_fetch_shared_handles(struct wsi_win32_swapchain *chain,
++                               const VkSwapchainCreateInfoKHR *create_info,
++                               uint32_t num_images)
++{
++   if (num_images == 0 || num_images > ARRAY_SIZE(chain->d3d11.shared_handles))
++      return false;
++   HMODULE umd = GetModuleHandleA("vgpu_d3d11.dll");
++   if (!umd)
++      umd = GetModuleHandleA("vgpu_d3d11_32.dll");
++   if (!umd)
++      return false;
++   typedef int (*PFN_TAKE_BACKBUFFERS)(UINT, UINT, UINT, UINT, HANDLE *);
++   PFN_TAKE_BACKBUFFERS take =
++      (PFN_TAKE_BACKBUFFERS)(void *)GetProcAddress(umd, "vgpu_wsi_take_backbuffers");
++   if (!take)
++      return false;
++   HANDLE handles[16] = { NULL };
++   if (!take(create_info->imageExtent.width, create_info->imageExtent.height,
++             DXGI_FORMAT_B8G8R8A8_UNORM, num_images, handles))
++      return false;
++   for (uint32_t i = 0; i < num_images; i++) {
++      if (!handles[i] || handles[i] == INVALID_HANDLE_VALUE) {
++         return false;
++      }
++      chain->d3d11.shared_handles[i] = handles[i];
++   }
++   return true;
++}
++
++/* A host-visible coherent memory type allowed for the image. */
++static uint32_t
++wsi_win32_shared_memory_type(const struct wsi_device *wsi, uint32_t type_bits)
++{
++   const VkMemoryPropertyFlags req =
++      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
++   for (uint32_t i = 0; i < wsi->memory_props.memoryTypeCount; i++) {
++      if ((type_bits & (1u << i)) &&
++          (wsi->memory_props.memoryTypes[i].propertyFlags & req) == req)
++         return i;
++   }
++   for (uint32_t i = 0; i < wsi->memory_props.memoryTypeCount; i++) {
++      if (type_bits & (1u << i))
++         return i;
++   }
++   return 0;
++}
++
++static VkResult
++wsi_win32_create_shared_mem(const struct wsi_swapchain *drv_chain,
++                            const struct wsi_image_info *info,
++                            struct wsi_image *image)
++{
++   struct wsi_win32_swapchain *chain =
++      (struct wsi_win32_swapchain *)drv_chain;
++   const struct wsi_device *wsi = chain->base.wsi;
++   const uint32_t image_idx =
++      ((uintptr_t)image - (uintptr_t)&chain->images[0]) /
++      sizeof(chain->images[0]);
++
++   HANDLE shared = chain->d3d11.shared_handles[image_idx];
++   if (!shared || shared == INVALID_HANDLE_VALUE) {
++      wsi_common_vk_warn_once("vgpu wsi: shared back buffer handle unavailable, "
++                              "falling back to slow path\n");
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++   }
++
++   VkMemoryRequirements reqs;
++   wsi->GetImageMemoryRequirements(chain->base.device, image->image, &reqs);
++
++   VkMemoryDedicatedAllocateInfo dedicated_info = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
++      .pNext = NULL,
++      .image = image->image,
++      .buffer = VK_NULL_HANDLE,
++   };
++   VkImportMemoryWin32HandleInfoKHR import_info = {
++      .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR,
++      .pNext = &dedicated_info,
++      .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT,
++      .handle = shared,
++      .name = NULL,
++   };
++   const VkMemoryAllocateInfo memory_info = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++      .pNext = &import_info,
++      .allocationSize = reqs.size,
++      .memoryTypeIndex =
++         wsi_win32_shared_memory_type(wsi, reqs.memoryTypeBits),
++   };
++
++   VkResult result = wsi->AllocateMemory(chain->base.device, &memory_info,
++                                         &chain->base.alloc, &image->memory);
++   if (result != VK_SUCCESS) {
++      wsi_common_vk_warn_once("vgpu wsi: shared back buffer import failed\n");
++      return result;
++   }
++
++   image->num_planes = 1;
++   image->sizes[0] = reqs.size;
++   image->row_pitches[0] = info->create.extent.width * 4;
++   image->offsets[0] = 0;
++   return VK_SUCCESS;
++}
++
++VkResult
++wsi_win32_shared_configure_image(const struct wsi_swapchain *chain,
++                                 const VkSwapchainCreateInfoKHR *pCreateInfo,
++                                 const struct wsi_win32_shared_image_params *params,
++                                 struct wsi_image_info *info)
++{
++   (void)params;
++   /* External memory image: on Windows Venus rewrites it to DRM_FORMAT_MOD_LINEAR,
++    * the layout DXVK's MISC_SHARED back buffer is created with. */
++   VkResult result = wsi_configure_image(
++      chain, pCreateInfo, VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT,
++      info);
++   if (result != VK_SUCCESS)
++      return result;
++
++   info->create_mem = wsi_win32_create_shared_mem;
++   return VK_SUCCESS;
++}
++
+ static void
+ wsi_win32_swapchain_finish_d3d11(struct wsi_win32_swapchain *chain)
+ {
+@@ -657,27 +813,25 @@ wsi_win32_swapchain_init_d3d11(struct wsi_win32_swapchain *chain,
+        create_info->imageFormat != VK_FORMAT_B8G8R8A8_SRGB)
+       return;
+ 
+-   /* An HWND takes one DXGI swapchain.  A new Vulkan swapchain for the
+-    * same window (resize) takes over the bound one and resizes it, which is
+-    * much cheaper than a new device; the old Vulkan swapchain is retired.
++   /* DXGI flip-model swapchains need at least two back buffers.  A 1-image
++    * Vulkan swapchain (Zink/WGL) still gets a 2-buffer flip chain: the CPU
++    * image is uploaded into the current back buffer at each present and
++    * Present rotates the two D3D11 buffers, so DWM always receives whole
++    * frames instead of sampling a GDI StretchBlt mid-write.
+     */
+-   struct wsi_win32_swapchain *old = chain->surface->d3d11_owner;
+-   if (old) {
+-      chain->d3d11 = old->d3d11;
+-      memset(&old->d3d11, 0, sizeof(old->d3d11));
+-      old->status = VK_ERROR_OUT_OF_DATE_KHR;
+-      chain->surface->d3d11_owner = NULL;
++   const uint32_t buffer_count =
++      create_info->minImageCount < 2 ? 2 : create_info->minImageCount;
++   if (buffer_count > 16)
++      return;
+ 
+-      HRESULT hr = chain->d3d11.sc->ResizeBuffers(
+-         0, create_info->imageExtent.width, create_info->imageExtent.height,
+-         DXGI_FORMAT_UNKNOWN,
+-         chain->d3d11.tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0);
+-      if (SUCCEEDED(hr)) {
+-         chain->surface->d3d11_owner = chain;
+-         return;
+-      }
+-      wsi_win32_swapchain_finish_d3d11(chain);
+-   }
++   /* An HWND takes one DXGI swapchain.  A new Vulkan swapchain for the same
++    * window (resize) retires the bound D3D11 swapchain and creates a fresh
++    * one: with shared images a ResizeBuffers cannot succeed while the old
++    * chain's Vulkan images still hold the back buffers' imported handles.
++    */
++   struct wsi_win32_swapchain *old = chain->surface->d3d11_owner;
++   if (old)
++      wsi_win32_swapchain_finish_d3d11(old);
+ 
+    /* System32 only: an app-local d3d11.dll (DXVK) must not be picked up */
+    HMODULE d3d11_mod =
+@@ -727,7 +881,7 @@ wsi_win32_swapchain_init_d3d11(struct wsi_win32_swapchain *chain,
+       desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+       desc.SampleDesc.Count = 1;
+       desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+-      desc.BufferCount = 2;
++      desc.BufferCount = buffer_count;
+       desc.Scaling = DXGI_SCALING_STRETCH;
+       desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+       desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+@@ -742,6 +896,8 @@ wsi_win32_swapchain_init_d3d11(struct wsi_win32_swapchain *chain,
+          goto fail;
+    }
+ 
++   chain->d3d11.buffer_count = buffer_count;
++   chain->d3d11.current_index = 0;
+    chain->surface->d3d11_owner = chain;
+    return;
+ 
+@@ -753,8 +909,51 @@ static VkResult
+ wsi_win32_queue_present_d3d11(struct wsi_win32_swapchain *chain,
+                               struct wsi_win32_image *image)
+ {
++   const bool fifo =
++      chain->base.present_mode == VK_PRESENT_MODE_FIFO_KHR ||
++      chain->base.present_mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR;
++   const UINT flags =
++      !fifo && chain->base.present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR &&
++      chain->d3d11.tearing ? DXGI_PRESENT_ALLOW_TEARING : 0;
++
++   HRESULT hr;
++   if (chain->d3d11.shared_images) {
++      /* vgpu P4: the Vulkan image is the back buffer itself (same shared
++       * linear memory), so the rendered frame is already in the buffer the
++       * DXGI flip will show.  No UpdateSubresource, no staging copy.
++       * The app renders into that memory through its own Vulkan queue, so
++       * wait for the frame fence (signaled once the app's present wait
++       * semaphores are done) before letting the flip sample it. */
++      uint32_t idx = (uint32_t)(image - chain->images);
++      if (idx < chain->base.image_count &&
++          chain->base.fences[idx] != VK_NULL_HANDLE) {
++         VkResult wait_res = chain->wsi->wsi->WaitForFences(
++            chain->base.device, 1, &chain->base.fences[idx], false, UINT64_MAX);
++         if (wait_res != VK_SUCCESS) {
++            image->state = WSI_IMAGE_IDLE;
++            return wait_res;
++         }
++      }
++      hr = chain->d3d11.sc->Present(fifo ? 1 : 0, flags);
++      if (SUCCEEDED(hr) || hr == DXGI_STATUS_OCCLUDED)
++         chain->d3d11.current_index =
++            (chain->d3d11.current_index + 1) % chain->d3d11.buffer_count;
++      image->state = WSI_IMAGE_IDLE;
++      switch (hr) {
++      case S_OK:
++      case DXGI_STATUS_OCCLUDED:
++         return chain->status;
++      case DXGI_ERROR_DEVICE_REMOVED:
++      case DXGI_ERROR_DEVICE_RESET:
++         chain->status = VK_ERROR_OUT_OF_DATE_KHR;
++         return chain->status;
++      default:
++         return FAILED(hr) ? VK_ERROR_OUT_OF_HOST_MEMORY : chain->status;
++      }
++   }
++
+    ID3D11Texture2D *back = NULL;
+-   HRESULT hr = chain->d3d11.sc->GetBuffer(0, IID_PPV_ARGS(&back));
++   hr = chain->d3d11.sc->GetBuffer(0, IID_PPV_ARGS(&back));
+    if (SUCCEEDED(hr)) {
+       /* vgpu: on hosts whose Vulkan driver exports device memory uncached the
+        * image is mapped write-combined, and UpdateSubresource would read it
+@@ -780,13 +979,6 @@ wsi_win32_queue_present_d3d11(struct wsi_win32_swapchain *chain,
+       chain->d3d11.ctx->UpdateSubresource(back, 0, NULL, src,
+                                           image->base.row_pitches[0], 0);
+       back->Release();
+-
+-      const bool fifo =
+-         chain->base.present_mode == VK_PRESENT_MODE_FIFO_KHR ||
+-         chain->base.present_mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR;
+-      const UINT flags =
+-         !fifo && chain->base.present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR &&
+-         chain->d3d11.tearing ? DXGI_PRESENT_ALLOW_TEARING : 0;
+       hr = chain->d3d11.sc->Present(fifo ? 1 : 0, flags);
+    }
+ 
+@@ -833,7 +1025,8 @@ wsi_win32_swapchain_destroy(struct wsi_swapchain *drv_chain,
+    for (uint32_t i = 0; i < chain->base.image_count; i++)
+       wsi_win32_image_finish(chain, allocator, &chain->images[i]);
+ 
+-   DeleteDC(chain->chain_dc);
++   if (chain->chain_dc)
++      DeleteDC(chain->chain_dc);
+ 
+    if (chain->surface->current_swapchain == chain)
+       chain->surface->current_swapchain = NULL;
+@@ -891,6 +1084,16 @@ wsi_win32_acquire_next_image(struct wsi_swapchain *drv_chain,
+    if (chain->status != VK_SUCCESS)
+       return chain->status;
+ 
++   if (chain->d3d11.shared_images) {
++      /* DXGI flip model only lets the current back buffer be acquired. */
++      uint32_t index = chain->d3d11.current_index;
++      if (chain->images[index].state != WSI_IMAGE_IDLE)
++         return VK_ERROR_OUT_OF_DATE_KHR;
++      *image_index = index;
++      chain->images[index].state = WSI_IMAGE_DRAWING;
++      return VK_SUCCESS;
++   }
++
+    for (uint32_t i = 0; i < chain->base.image_count; i++) {
+       if (chain->images[i].state == WSI_IMAGE_IDLE) {
+          *image_index = i;
+@@ -970,6 +1173,27 @@ wsi_win32_queue_present_dxgi(struct wsi_win32_swapchain *chain,
+    return VK_SUCCESS;
+ }
+ 
++/* vgpu: the GDI present path writes the window's redirection surface with
++ * StretchBlt, which DWM may be reading at the same time.  Flush the
++ * composition queue first so the write starts right after a DWM pass and
++ * finishes before the next one; otherwise Zink/GL windows occasionally
++ * showed a frame boundary (1-2 captures per ~100).
++ */
++static void
++wsi_win32_dwm_flush(void)
++{
++   static HRESULT (*pfn)(void) = NULL;
++   static bool resolved = false;
++   if (!resolved) {
++      resolved = true;
++      HMODULE m = LoadLibraryW(L"dwmapi.dll");
++      if (m)
++         pfn = (HRESULT (*)(void))(void *)GetProcAddress(m, "DwmFlush");
++   }
++   if (pfn)
++      pfn();
++}
++
+ static VkResult
+ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
+                         uint32_t image_index,
+@@ -1007,6 +1231,7 @@ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
+       dptr += image->sw.bmp_row_pitch;
+       ptr += image->base.row_pitches[0];
+    }
++   wsi_win32_dwm_flush();
+    if (!StretchBlt(chain->chain_dc, 0, 0, chain->extent.width, chain->extent.height, image->sw.dc, 0, 0, chain->extent.width, chain->extent.height, SRCCOPY))
+       chain->status = VK_ERROR_MEMORY_MAP_FAILED;
+ 
+@@ -1090,13 +1315,15 @@ wsi_win32_surface_create_swapchain_dxgi(
+ }
+ 
+ static VkResult
+-wsi_win32_surface_create_swapchain(
++wsi_win32_surface_create_swapchain_try(
+    VkIcdSurfaceBase *icd_surface,
+    VkDevice device,
+    struct wsi_device *wsi_device,
+    const VkSwapchainCreateInfoKHR *create_info,
+    const VkAllocationCallbacks *allocator,
+-   struct wsi_swapchain **swapchain_out)
++   struct wsi_swapchain **swapchain_out,
++   bool allow_shared,
++   bool *shared_used)
+ {
+    wsi_win32_surface *surface = (wsi_win32_surface *)icd_surface;
+    struct wsi_win32 *wsi =
+@@ -1122,17 +1349,57 @@ wsi_win32_surface_create_swapchain(
+    struct wsi_cpu_image_params cpu_image_params = {
+       { WSI_IMAGE_TYPE_CPU },
+    };
++   struct wsi_win32_shared_image_params shared_image_params = {
++      { WSI_IMAGE_TYPE_WIN32_SHARED },
++   };
+ 
+    bool supports_dxgi = wsi->dxgi.factory &&
+                         wsi->dxgi.dcomp &&
+                         wsi->wsi->win32.get_d3d12_command_queue;
++
++   /* vgpu P4: render straight into the D3D11 flip swapchain's back buffers
++    * (shared linear images imported into Vulkan) instead of uploading a CPU
++    * image with UpdateSubresource at present.  init_d3d11 needs the surface
++    * and runs before wsi_swapchain_init, which only clears chain->base. */
++   chain->surface = surface;
++   chain->wsi = wsi;
++   bool sw_shared = false;
++   *shared_used = false;
++   /* vgpu P4: share the back buffers only for headroom-rich (>= 3 images)
++    * mailbox/immediate flip chains: a 2-image FIFO chain or a Zink 1-image
++    * chain stays on the CPU upload path, where the present fence ordering and
++    * DWM's buffer handoff are known-good.  (IMMEDIATE/MAILBOX have no FIFO
++    * queueing semantics to reconcile with the DXGI back-buffer rotation.) */
++   const bool shared_mode =
++      create_info->presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR ||
++      create_info->presentMode == VK_PRESENT_MODE_MAILBOX_KHR;
++   if (allow_shared && !supports_dxgi && wsi->sw_dxgi &&
++       wsi_win32_sw_shared_enabled() && shared_mode &&
++       num_images >= 3 && num_images <= 16 &&
++       (create_info->imageFormat == VK_FORMAT_B8G8R8A8_UNORM ||
++        create_info->imageFormat == VK_FORMAT_B8G8R8A8_SRGB)) {
++      wsi_win32_swapchain_init_d3d11(chain, create_info, surface->base.hwnd);
++      if (chain->d3d11.sc &&
++          wsi_win32_fetch_shared_handles(chain, create_info, num_images)) {
++         chain->d3d11.shared_images = true;
++         sw_shared = true;
++         *shared_used = true;
++      } else if (chain->d3d11.sc) {
++         /* no shared handles for these back buffers: drop the probe swapchain
++          * and use the CPU image + UpdateSubresource path below */
++         wsi_win32_swapchain_finish_d3d11(chain);
++      }
++   }
++
+    struct wsi_base_image_params *image_params = supports_dxgi ?
+-      &dxgi_image_params.base : &cpu_image_params.base;
++      &dxgi_image_params.base : sw_shared ?
++      &shared_image_params.base : &cpu_image_params.base;
+ 
+    VkResult result = wsi_swapchain_init(wsi_device, &chain->base, device,
+                                         create_info, image_params,
+                                         allocator);
+    if (result != VK_SUCCESS) {
++      wsi_win32_swapchain_finish_d3d11(chain);
+       vk_free(allocator, chain);
+       return result;
+    }
+@@ -1166,7 +1433,7 @@ wsi_win32_surface_create_swapchain(
+       chain->base.image_count++;
+    }
+ 
+-   if (!chain->dxgi && wsi->sw_dxgi)
++   if (!chain->dxgi && wsi->sw_dxgi && !sw_shared)
+       wsi_win32_swapchain_init_d3d11(chain, create_info, chain->wnd);
+ 
+    *swapchain_out = &chain->base;
+@@ -1183,6 +1450,29 @@ fail:
+    return result;
+ }
+ 
++VkResult
++wsi_win32_surface_create_swapchain(
++   VkIcdSurfaceBase *icd_surface,
++   VkDevice device,
++   struct wsi_device *wsi_device,
++   const VkSwapchainCreateInfoKHR *create_info,
++   const VkAllocationCallbacks *allocator,
++   struct wsi_swapchain **swapchain_out)
++{
++   bool shared_used = false;
++   VkResult result = wsi_win32_surface_create_swapchain_try(
++      icd_surface, device, wsi_device, create_info, allocator, swapchain_out,
++      true, &shared_used);
++   if (result != VK_SUCCESS && shared_used) {
++      /* the shared back-buffer import failed (e.g. the UMD could not hand
++       * out a handle): recreate the swapchain on the CPU upload path */
++      result = wsi_win32_surface_create_swapchain_try(
++         icd_surface, device, wsi_device, create_info, allocator, swapchain_out,
++         false, &shared_used);
++   }
++   return result;
++}
++
+ static IDXGIFactory4 *
+ dxgi_get_factory(bool debug)
+ {

@@ -1,0 +1,16 @@
+[workspace]
+members = ["vgpu3d-abi", "vgpu3d-vk", "vgpu3d-umd", "vgpu3d-bench", "vgpu3d-tear", "vgpu3d-tools", "vgpu3d-dcompshim", "vgpu3d-xtask"]
+resolver = "2"
+
+[workspace.package]
+version = "1.0.26361"
+edition = "2021"
+license = "MITNC-1.1"
+repository = "https://github.com/the-shop/vgpu3d"
+
+[profile.release]
+panic = "abort"
+lto = true
+codegen-units = 1
+opt-level = 3
+strip = "symbols"

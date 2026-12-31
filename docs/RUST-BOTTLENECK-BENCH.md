@@ -1,0 +1,230 @@
+# Rust UMD — Phase 7 bottleneck benchmark (latency vs throughput)
+
+> **Phase 8 correction:** the "2 GPU copies (companion + staging)" path inference below
+> is superseded by direct measurement — the present companion is absent on this host
+> (shared LINEAR backbuffer); see `docs/RUST-BOTTLENECK-INVESTIGATION.md` §1.
+
+Date: 2026-12-30. Guest build **1.0.26361.9110** (full Rust UMD, C backend retired;
+UMD md5 `A66B24664FEA5EC98A93FD51DD5E41A1`). Measurement-only: no driver/KMD changes,
+no fixes implemented (Phase 8). Raw data and probe sources are kept outside the repo in
+the workspace `bottleneck_bench/` directory.
+
+## Environment
+
+- Host: AMD Ryzen 7 9700X (8C/16T) iGPU RAPHAEL_MENDOCINO, RADV/radeonsi; QEMU 10.2.1
+  (`virtio-vga-gl`, `blob`, `venus`, `hostmem=4G`). Host load average 1.9–4.2 during runs
+  (active background host workload); outlier trials marked.
+- Guest: 4 vCPU / 24 GiB, Windows 11, 1920x1080 RDP (`xfreerdp3 /gfx`), DWM 125 Hz
+  (`DWMFRAMEINTERVAL=8`), `Scanout=blob`, `vgpu.rs VirtIO GPU 3D (WDDM)`.
+- Tools: `vgpu_bench` (C++ 27-metric suite, same binary as earlier reports) + Rust
+  `vgpu_bench` cross-check; `vkcube`; phase-instrumented `vkcube_t`; `vm_fps_probe`;
+  DXVK-direct probes (`probe_bottleneck`, `probe_copy`, `probe_dxvk`, `probe_d3d11`);
+  ODS capture (`NPT_DEBUG=present_timing`, `VGPU_STATS_EVERY=120`); host iGPU busy % and
+  QEMU CPU telemetry.
+
+## Path map on 9110 (confirmed by ODS)
+
+- All windowed D3D11 flip/flip3/blt presents and Vulkan WSI presents reach the UMD with
+  `Blt` set (`flags` `0x21`/`0x31`/`0x1`) and take `vgpuBltSource`: **100 % blt** in ODS
+  (`blt=120 flip=0` every window; 720 presents in `vgpu_bench`, 1920 in `vkcube_t`).
+- Per present: 2 GPU copies (present companion + staging readback) + 2 CPU copies (UMD
+  memcpy + KMD `CpuBltTo`) + 0 virtio-gpu commands + 0 UMD present fences. Under RDP/blob
+  scanout `DwmComposing()` is false, so KMD `CpuBltTo` runs synchronously in the present
+  packet; dxgkrnl serialises the next blt present behind it.
+- Vulkan WSI (`vkcube`) adds a CPU round trip: `CopyImageToBuffer` + blocking
+  `WaitForFences`, then `UpdateSubresource` (CPU memcpy + GPU upload) into a D3D11
+  swapchain that then takes the same blt-readback path; 6–7 full-frame passes/frame.
+- ODS on 9110 shows ODS stage means (`wait` 26–383 µs median 231; `copy` 372–741 µs
+  median 431; `gate` 542–1711 µs; `cb` 33 µs) and **lock=0 / unlock=0–2 µs** (persistent
+  blt-source mapping in Rust; C-9090 ODS had lock 4–7 / unlock 2–4 µs). ODS run FPS is
+  reduced by the listener; probe/clean numbers below are canonical.
+- Virtqueue traffic: **0 B/s steady state** (KMD-authored `VIOGPU_CMD_BLT_CPU_COPY` is a
+  local DMA packet; Venus uses shared-memory rings). Not a bottleneck.
+
+## Latency — per-stage p50/p95/p99 (DXVK-direct, clean, µs)
+
+1280x720 (3.516 MiB) and 1/4/16 MiB (512x512 / 1024x1024 / 2048x2048 BGRA):
+
+| stage | 720p p50/p95/p99 | 1 MiB | 4 MiB | 16 MiB |
+|---|---:|---:|---:|---:|
+| Map stall (wait staging copy) | 356.1 / 379.6 / 408.1 | 153.8 / 187.3 / 498.6 | 367.8 / 919.9 / 954.3 | 2015.7 / 2152.9 / 2281.5 |
+| in-frame CPU memcpy | 187.9 / 206.4 / 211.4 | 56.3 / 66.3 / 73.1 | 214.4 / 234.7 / 287.3 | 881.3 / 924.2 / 1038.2 |
+| Flush+Signal+fence wait | 89.6 / 113.0 / 127.8 | 48.6 / 70.2 / 75.6 | 74.4 / 95.5 / 105.4 | 79.6 / 103.0 / 107.7 |
+| serial blt frame total | 638.4 / 677.8 / 729.7 | 260.8 / 305.6 / 633.2 | 661.6 / 1234.8 / 1283.8 | 2975.8 / 3128.8 / 3238.0 |
+| UMD-like async pipeline total | 505.2 / 548.7 / 556.7 | 107.1 / 180.8 / 194.6 | 575.3 / 738.2 / 760.7 | 1430.7 / 2770.4 / 3016.2 |
+| `UpdateSubresource` total | 490.0 / 667.6 / 4810.9 | 188.4 / 213.3 / 220.2 | 530.9 / 587.9 / 4910.4 | 1685.7 / 1728.9 / 1750.7 |
+| `UpdateSubresource` call only | 151.4 / 199.7 / 4057.6 | 43.5 / 49.6 / 56.8 | 171.9 / 188.8 / 4227.8 | 696.3 / 722.7 / 729.8 |
+| GPU copy single + fence | 120.2 / 133.3 / 136.2 | 89.5 / 111.1 / 117.8 | 132.5 / 149.9 / 156.2 | 327.2 / 353.7 / 363.8 |
+| GPU copy chain (100, per copy) | 64.1 / 86.9 / 86.9 | 52.1 / 57.1 / 57.1 | 72.0 / 76.5 / 76.5 | 264.2 / 270.6 / 270.6 |
+| Copy + blocking Map | 232.9 / 261.1 / 320.8 | 120.0 / 136.2 / 145.6 | 260.6 / 282.2 / 288.1 | 919.5 / 1048.7 / 1562.8 |
+| raw cached memcpy | 151.0 / 167.5 / 169.1 | 42.5 / 49.5 / 62.4 | 170.6 / 185.2 / 187.4 | 694.0 / 729.7 / 783.9 |
+
+UMD-like async pipeline at 720p (505 µs p50) matches clean present-clear p50 (514 µs).
+`UpdateSubresource` has multi-ms p99 tails (DXVK staging-buffer throttle).
+
+### Clear-only present by frame size (`vm_fps_probe`, sync 0)
+
+| frame | MiB | FLIP p50/p95/p99 (ms) | FLIP FPS | BLT p50/p95/p99 (ms) | BLT FPS |
+|---|---:|---:|---:|---:|---:|
+| 320x180 | 0.220 | 0.069 / 0.099 / 0.155 | 13576 | 0.163 / 0.208 / 0.257 | 5849 |
+| 640x360 | 0.879 | 0.128 / 0.180 / 0.226 | 7449 | 0.344 / 0.442 / 0.515 | 2806 |
+| 960x540 | 1.978 | 0.271 / 0.752 / 1.378 | 2115 | 0.781 / 1.072 / 1.407 | 1308 |
+| 1280x720 | 3.516 | **0.514 / 1.082 / 1.253** | **1713** (mean 0.584 ms) | **1.022 / 1.478 / 1.646** | **904** |
+| 1600x900 | 5.493 | 0.859 / 1.502 / 1.692 | 1103 | 1.700 / 2.212 / 2.441 | 570 |
+| 1920x1080 | 7.910 | 1.189 / 2.244 / 2.410 | 718 | **3.743 / 4.479 / 5.073** | **263** |
+
+1920x1080 BLT was reproduced in two extra 3 s trials (3.74–3.77 ms p50) — a real
+full-desktop BLT non-linearity.
+
+### Vsync / DWM / WSI modes
+
+| test | mean | p50 | p95 | p99 | jitter (p95−mean) |
+|---|---:|---:|---:|---:|---:|
+| D3D11 FLIP `Present(1)` 1280x720 (2 trials) | 8.000 ms | 7.93–7.95 ms | 8.36 ms | 8.48 ms | 0.36–0.42 ms |
+| D3D11 BLT `Present(1)` 1280x720 | 8.001 ms | 8.05 ms | 9.25 ms | 9.50 ms | 1.25 ms |
+| `DwmFlush` 125 Hz (clean) | 8.000 ms (124.999 FPS) | 8.081 ms | 8.296 ms | 8.410 ms | 0.296 ms |
+| Host frame callback 120 Hz (reference) | 8.338 ms | 8.332 ms | 8.449 ms | 8.522 ms | 0.111 ms |
+
+- Sync0 vs sync1 at 1280x720 FLIP: 1713 FPS uncapped vs 125.0 FPS locked to the DWM 125 Hz
+  timer. Guest sync1 jitter is 0.36–0.42 ms (2.8–3.4× host 120 Hz); GL swap1 does not lock
+  cleanly (61 FPS, p50 12.6 ms, p99 49.7 ms, bimodal).
+- `vkcube` 1280x720: MAILBOX 575.2/580.7 FPS, IMMEDIATE 553.4/554.1 FPS, FIFO 124.7 FPS.
+  Phase probe: `vkQueuePresentKHR` p50 1607–1628 µs / p95 2151–2319 / p99 2442–5007 µs;
+  wait_fence 2–3 µs, acquire 3–5 µs, record+submit 21–26 µs → >98 % inside present.
+  MAILBOX and IMMEDIATE are equal (CPU-present-bound, not queue-bound).
+
+### VKCUBE phase p50 vs size (MAILBOX)
+
+| size | MiB | FPS | present p50/p95/p99 (µs) |
+|---|---:|---:|---:|
+| 128x128 | 0.062 | 4259 | 145.2 / 230.8 / 463.9 |
+| 256x256 | 0.250 | 4133 | 164.6 / 242.5 / 510.9 |
+| 512x512 | 1.000 | 1885 | 364.4 / 559.4 / 2724.3 |
+| 1024x1024 | 4.000 | 465.3 | 1868.4 / 2923.5 / 5828.9 |
+| 1280x720 | 3.516 | 548.7 clean (578 canonical) | 1617.7 / 2235.1 / 3724.3 |
+| 1920x1080 | 7.910 | 291.1 | 3134.0 / 4384.1 / 8300.2 |
+
+### Fence / submit / queue depth
+
+- `vk_submit_fence_lat` p50 22–23 µs, p95 26–44 µs, p99 41–68 µs (C++ 5 trials; Rust
+  continuation 23.3/26.0 µs).
+- DXVK-direct `Signal+Flush+spin` empty p50 41.4 µs; 3 waits p50 117.3 µs (p99 1045 µs);
+  clear+copy+spin p50 33.7 µs. System runtime monitored fence (DXGI, not the Triton
+  present fence) 1.1 µs.
+- Queue depth: swapchain 2 (flip) / 3 (flip3) / 1 (BLT); UMD coherent ring 3 slots,
+  ODS `pipelined depth 2`; WSI `FRAME_LAG=2` + 1 pending async present. Displayed output
+  lags app by ~1–2 present intervals + DWM 8 ms + RDP encode.
+- Concurrency saturation (FLIP sync0 1280x720): N=1 ~1713 FPS; N=2 each 847/887 →
+  aggregate 1734 FPS; N=4 each 426–435 → aggregate 1716 FPS. Throughput is flat from one
+  process; per-process latency scales linearly (0.51 → 1.08 → 2.14 ms p50).
+
+## Throughput — copy stages at 1 / 4 / 16 MiB (p50, payload GB/s)
+
+| stage | 1 MiB | 4 MiB | 16 MiB | 720p |
+|---|---:|---:|---:|---:|
+| CPU cached memcpy | 24.3 GB/s | 24.2 | 23.9 | 23.9 |
+| UMD in-frame CPU memcpy | 18.3 | 19.3 | 18.9 | 19.3 |
+| GPU copy single + fence | 11.2 | 31.6 | 50.8 | 30.3 |
+| GPU copy chain (per copy) | 19.7 | 57.9 | 63.3 | 53.3 |
+| Copy + blocking Map | 8.7 | 16.0 | 17.6 | 15.5 |
+| `UpdateSubresource` total | 5.6 | 6.4 | 9.9 | 7.0 |
+| Vulkan H2D / D2H sync | 14.5 / 14.0 | 19.4 / 19.3 | 19.6 / 19.5 | — |
+| Vulkan copy chain | 20.2 | 22.1 | 22.5 | — |
+| OpenCL write / read sync | 18.9 / 18.7 | 21.9 / 22.6 | 23.4 / 23.4 | — |
+
+- Present frame payload rates: FLIP clear 6.31 GB/s (1713 FPS), BLT clear 3.33 GB/s,
+  3D flip 5.00 GB/s (1357 FPS), vkcube 2.13 GB/s (578 FPS); DXVK-direct blt frame
+  probe 5.70 GB/s. Aggregate traffic is ~24–40 GB/s across 4–7 full-frame passes —
+  at the measured CPU/GPU copy ceilings.
+- KMD `CpuBltTo` is not instrumented (no kernel changes); inferred same memory-copy
+  class as CPU memcpy (~24 GB/s payload ceiling, 80–150 µs at 720p).
+- GPU utilisation (host telemetry, 0.25 s samples): iGPU busy avg 19–27 % for the full
+  `vgpu_bench` suite, 42–70 % FLIP sweep, 55–71 % BLT sweep, 79 % vkcube MAILBOX, 37 %
+  FIFO/IMMEDIATE, 52 % vkcube 1080p, 62 % 2/4 concurrent; **max 100 %** in every path.
+  QEMU CPU 120–370 % of one host core.
+- Virtqueue: 0 B/s steady state (see path map); protocol/ring is not a ceiling.
+
+## `time = a + b·size` fits (p50, least squares)
+
+| path | range | a (µs) | b (µs/MiB) | 1/b (GB/s payload) | R² |
+|---|---|---:|---:|---:|---:|
+| D3D11 clear FLIP sync0 present | 0.22–7.91 MiB | **3.7** | **150.4** | 6.6 | 0.997 |
+| D3D11 clear BLT sync0 present | 0.22–5.49 MiB | **116.1** | **283.8** | 3.5 | 0.986 |
+| vkcube WSI MAILBOX present | 0.062–7.91 MiB | **106.2** | **397.7** | 2.5 | 0.989 |
+| D3D11 blt frame probe (serial) | 1–16 MiB | ≈2 | **184.7** | 5.4 | 0.997 |
+| UMD-like async pipeline (no fence wait) | 1–16 MiB | 154.3 | 81.6 | 12.3 | 0.967 |
+| `UpdateSubresource` total | 1–16 MiB | **122.1** | **98.2** | 10.2 | 0.999 |
+| CPU cached memcpy | 1–16 MiB | −2.1 | **43.4** | **23.0** | 1.000 |
+| GPU copy chain | 1–16 MiB | 21.5 | **15.0** | **66.9** | 0.986 |
+| Copy + blocking Map | 1–16 MiB | 52.2 | 54.0 | 18.5 | 0.999 |
+| Vulkan H2D / D2H sync | 1–16 MiB | 5.4 / 14.3 | 52.2 / 51.8 | 19.2 / 19.3 | 0.999 |
+| OpenCL write / read sync | 1–16 MiB | 10.4 / 8.5 | 43.6 / 43.7 | 22.9 / 22.9 | 1.000 |
+
+BLT nonlinearity: 720p→1080p local slope 619 µs/MiB (3.74 ms at 7.91 MiB); FLIP stays
+linear through 8.29 MiB. Fixed `Flush+fence` cost ≈ 67 µs (b≈1 µs/MiB), not size-driven.
+
+## Verdict
+
+**3D apps / uncapped present — throughput is the more serious bottleneck.** At 1280x720
+the fixed latency floor is ~4–120 µs (0.5–7 % of frame time) while the per-byte copy term
+is 72–100 %: FLIP clear p50 514 µs (fit b·size 529 µs), 3D flip mean 737 µs (1357 FPS),
+BLT clear 1.02 ms (904 FPS), vkcube mean 1729 µs (578 FPS; 81 % per-byte, 6 % fixed).
+Copy stages scale linearly 1/4/16 MiB at 19–24 GB/s (CPU/Vulkan/OpenCL payload) and
+63–67 GB/s (GPU payload), iGPU hits 100 %, and aggregate FPS is flat from 1 to 4
+concurrent processes — the path saturates guest memory-copy/GPU bandwidth with 4–7
+redundant full-frame passes.
+
+Reducible headroom (720p, measured where possible): UMD CPU memcpy 188 µs; KMD `CpuBltTo`
+inferred 80–150 µs; companion GPU copy ~64 µs; staging copy + Map stall 356 µs (GPU copy
+~64 µs, rest sync/ordering; early Flush overlaps it); Flush/fence wait 90 µs; WSI round
+trip `UpdateSubresource` 490 µs + `CopyImageToBuffer`/WSI fence wait ~100–200 µs +
+async-handoff fixed ~110–145 µs. Prior P1+P2+P3 estimate ~+10–35 % 3D flip; P4 shared-
+texture WSI ~vkcube 0.9–1.1 ms (900–1100 FPS, +55–90 %); true windowed flip (P5) is the
+only route toward the host-native 0.228 ms (4389 FPS) ceiling.
+
+**RDP interactive 2D desktop — latency is the binding limit, but it is given (DWM/RDP).**
+The DWM 8 ms timer (125 Hz, `DwmFlush` 125.00 FPS, jitter 0.30 ms) and dxgkrnl present
+serialisation set the cadence; sync1 locks to 125 FPS regardless of driver copy cost.
+Per-present copy at a 720p window is 0.51 ms FLIP / 1.02 ms BLT (6 % / 13 % of budget);
+1080p FLIP is 1.19 ms (15 %), only full-screen BLT reaches 3.74 ms (47 % of budget).
+Reducing copy work improves headroom/jitter, not sync1 FPS.
+
+Classification: **given** = WDDM/DXGI blt-present model, dxgkrnl present serialisation
+(synchronous KMD copy under RDP), DWM/vsync 125 Hz, swapchain depth; **reducible** =
+redundant companion/staging GPU copies, UMD/KMD CPU copy efficiency, Map/fence ordering,
+WSI CPU→GPU round trip and async handoff; **throughput ceiling** = guest memory-copy
+bandwidth and iGPU copy/compose (virtqueue 0 B/s steady state is not a limit).
+
+## Parity — 9110 (full Rust UMD) vs 9102 reference
+
+Lineage: 9090/9095 = C UMD baseline; 9102 = Rust UMD hybrid (C backend still compiled);
+9110 = full Rust UMD (C backend retired). 9102 numbers are from the earlier AMD-iGPU FPS
+rerun (same C++ bench/RDP/DWM settings).
+
+| metric | 9102 | 9110 (median / range) | delta |
+|---|---:|---:|---|
+| `win32_dwm_flush` | 125.19 | 125.92 (124.97–126.06) | +0.6 % |
+| `d3d11_3d_flip_720p` | 1337.81 | 1357.15 (1234–1360; one 681 outlier) | +1.4 % |
+| `d3d11_3d_flip_3buf_720p` | 1343.08 | 1317–1357 | −2 % |
+| `d3d11_3d_blt_720p` | 751.15 | 725.45 (678–746) | −3 % |
+| `gl_3d_scene_720p` | 398.25 | 398.3 quiet (median 293 under host load) | ≈0 |
+| `vk_submit_fence_lat` | 23.03 µs | p50 22–23 µs | ≈0 |
+| `cl_fp32_compute` | 520.35 GFLOPS | 515–518 quiet | −0.5 % |
+| `vkcube` MAILBOX / FIFO / IMMEDIATE | 580.37 / 124.81 / 555.53 | 578 (575/581) / 124.69 / 553.7 | ≤0.5 % |
+| present clear FLIP sync0 | 1746.3 | 1726 / 1700 / 1726 | ≈0 |
+| present clear BLT sync0 | 883.8 | 903.9 | +2.3 % |
+| DWM `=8` jitter | 0.313 ms | 0.296 ms clean | similar |
+| ODS blt lock/unlock | 4–7 / 2–4 µs (C) | **0 / 0–2 µs** (Rust) | persistent-map win |
+
+No throughput or latency regression vs 9102; path classification, stage ratios and size
+fits match the earlier audit, plus the persistent-mapping lock/unlock improvement.
+
+## Artifacts
+
+Raw data (not committed): workspace `bottleneck_bench/` — `raw/{clean,rest,verify,ods}/`,
+`raw/probe_bottleneck.txt`, `raw/probe_copy.txt`, `raw/probe_dxvk.txt`,
+`raw/probe_d3d11.txt`, `raw/analysis.txt`, `raw/guest_final_state.txt`; probe sources and
+runners in `probes/`, `run_probes.py`, `run_session.py`, `analyze.py`.
+
+Guest left on 1.0.26361.9110, DEV=OK, RDP open, DWMFRAMEINTERVAL=8, Scanout=blob, no
+active tests, no leftover sessions, zero App 1000 / TDR since the run window.

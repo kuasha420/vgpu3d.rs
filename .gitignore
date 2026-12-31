@@ -1,0 +1,42 @@
+# third-party trees (our changes live in patches/ and on their local branches)
+/upstream/
+/mesa/
+/toolchain/
+# build output
+/out/
+/scratch/
+# the build root the scripts expect (R=/workspace/driver): a symlink to this checkout
+/driver
+*.obj
+*.o
+# build products and logs
+*.exe
+*.dll
+*.sys
+*.pdb
+*.lib
+*.a
+*.cat
+*.zip
+*.log
+# local credentials and environment: never in the repo
+.env
+*.key
+*.pem
+*.pfx
+auth-key*
+# editors, tools, OS
+.vscode/
+.idea/
+.vs/
+*.swp
+*~
+*.orig
+*.rej
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
+
+# keep the Rust workspace lockfile for reproducible builds
+!/rust/Cargo.lock

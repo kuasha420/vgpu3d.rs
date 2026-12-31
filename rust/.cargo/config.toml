@@ -1,0 +1,13 @@
+[target.x86_64-pc-windows-gnu]
+linker = "x86_64-w64-mingw32-gcc-posix"
+ar = "x86_64-w64-mingw32-ar"
+rustflags = ["-C", "link-args=-Wl,--allow-multiple-definition"]
+
+[source.crates-io]
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "vendor"
+
+[alias]
+xtask = "run --offline --package vgpu3d-xtask --"

@@ -1,0 +1,281 @@
+//! Single process-wide configuration loaded once from the registry and
+//! environment.
+//!
+//! Replaces the scattered per-module `OnceLock`s / registry reads for
+//! `Scanout`, `BltPipeline`, `BltEarlyFlush`, `BltPersistentMap`, `BltAvx2`,
+//! `FbAsync`, `LinearBackbuffer`, `TearCheck` and `VGPU_STATS_EVERY`. The
+//! registry value names, defaults, clamps and ODS log lines are unchanged; the
+//! active overrides are logged from `load`.
+
+use std::sync::OnceLock;
+
+#[cfg(target_os = "windows")]
+use crate::tr_log;
+
+/// Max blt pipeline depth (`VGPU_BLT_STAGING_RING - 1` = 3 - 1).
+pub const BLT_PIPELINE_MAX: u32 = 2;
+/// Default statistical log interval in frames.
+pub const STATS_EVERY_DEFAULT: u32 = 600;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VgpuConfig {
+    /// `Scanout` (REG_SZ) == "blob", or the RDP remote-session default.
+    pub scanout_blob: bool,
+    /// `BltPipeline` (REG_DWORD, default 2), clamped to 0..=2.
+    pub blt_pipeline: u32,
+    /// `BltEarlyFlush` (REG_DWORD, default 1).
+    pub blt_early_flush: bool,
+    /// `BltPersistentMap` (REG_DWORD, default 1).
+    pub blt_persistent_map: bool,
+    /// `BltAvx2` (REG_DWORD, default 1).
+    pub blt_avx2: bool,
+    /// `FbAsync` (REG_DWORD, default 1).
+    pub fb_async: bool,
+    /// `LinearBackbuffer` (REG_DWORD): `Some(on)` forced, `None` = probe.
+    pub linear_backbuffer: Option<bool>,
+    /// `TearCheck` (REG_DWORD, default 0).
+    pub tear_check: bool,
+    /// `VGPU_STATS_EVERY` (> 1, default 600).
+    pub stats_every: u32,
+    /// `WsiShared` (REG_DWORD, default 1) or `VGPU_WSI_SHARED`: Vulkan WSI
+    /// shared-back-buffer present path. `false` makes the UMD refuse to hand
+    /// out shared back-buffer handles, so Venus falls back to the CPU upload
+    /// path (pre-P4 behaviour).
+    pub wsi_shared: bool,
+}
+
+impl VgpuConfig {
+    /// Built-in defaults matching an empty registry and environment.
+    pub const fn defaults() -> Self {
+        Self {
+            scanout_blob: false,
+            blt_pipeline: 2,
+            blt_early_flush: true,
+            blt_persistent_map: true,
+            blt_avx2: true,
+            fb_async: true,
+            linear_backbuffer: None,
+            tear_check: false,
+            stats_every: STATS_EVERY_DEFAULT,
+            wsi_shared: true,
+        }
+    }
+
+    /// Clamps the raw `BltPipeline` REG_DWORD to the staging ring depth.
+    pub fn clamp_blt_pipeline(raw: u32) -> u32 {
+        let depth = raw as i32;
+        if depth < 0 {
+            0
+        } else if depth > BLT_PIPELINE_MAX as i32 {
+            BLT_PIPELINE_MAX
+        } else {
+            depth as u32
+        }
+    }
+
+    /// `VGPU_STATS_EVERY` must be > 1, else the 600-frame default applies.
+    pub fn clamp_stats_every(raw: Option<i32>) -> u32 {
+        match raw {
+            Some(n) if n > 1 => n as u32,
+            _ => STATS_EVERY_DEFAULT,
+        }
+    }
+
+    /// Builds the config from raw registry/environment values, applying the
+    /// same clamping rules the per-module loaders used.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_raw(
+        scanout_blob: bool,
+        blt_pipeline_raw: u32,
+        blt_early_flush: bool,
+        blt_persistent_map: bool,
+        blt_avx2: bool,
+        fb_async: bool,
+        linear_backbuffer: Option<bool>,
+        tear_check: bool,
+        stats_every_raw: Option<i32>,
+        wsi_shared: bool,
+    ) -> Self {
+        Self {
+            scanout_blob,
+            blt_pipeline: Self::clamp_blt_pipeline(blt_pipeline_raw),
+            blt_early_flush,
+            blt_persistent_map,
+            blt_avx2,
+            fb_async,
+            linear_backbuffer,
+            tear_check,
+            stats_every: Self::clamp_stats_every(stats_every_raw),
+            wsi_shared,
+        }
+    }
+}
+
+static CONFIG: OnceLock<VgpuConfig> = OnceLock::new();
+
+/// The process-wide configuration; loaded once and logged on first access.
+pub fn config() -> &'static VgpuConfig {
+    CONFIG.get_or_init(load)
+}
+
+#[cfg(target_os = "windows")]
+fn load() -> VgpuConfig {
+    use crate::os;
+    use crate::winapi;
+
+    let scanout_blob = match os::reg_sz::<16>(c"Scanout") {
+        Some(s) => s.as_str().is_some_and(|v| v.eq_ignore_ascii_case("blob")),
+        // Remote sessions (RDP/IddCx) capture DWM primaries directly and never
+        // invoke VioGpuVidPN framebuffer present, so default to blob scanout.
+        None => {
+            // SAFETY: GetSystemMetrics takes an index constant and has no
+            // pointer preconditions.
+            unsafe { winapi::GetSystemMetrics(winapi::SM_REMOTESESSION) != 0 }
+        }
+    };
+    let blt_pipeline_raw = os::reg_dword(c"BltPipeline", 2);
+    let blt_early_flush = os::reg_dword(c"BltEarlyFlush", 1) != 0;
+    let blt_persistent_map = os::reg_dword(c"BltPersistentMap", 1) != 0;
+    let blt_avx2 = os::reg_dword(c"BltAvx2", 1) != 0;
+    let fb_async = os::reg_dword(c"FbAsync", 1) != 0;
+    let linear_backbuffer = os::reg_dword_opt(c"LinearBackbuffer").map(|v| v != 0);
+    let tear_check = os::reg_dword(c"TearCheck", 0) != 0;
+    let stats_every_raw = os::getenv_a::<64>(c"VGPU_STATS_EVERY")
+        .and_then(|s| s.as_str().and_then(|v| v.trim().parse::<i32>().ok()));
+    // Same precedence as Venus: a non-empty VGPU_WSI_SHARED wins over the
+    // registry value; anything whose first byte is not '0' means on.
+    let wsi_shared = match os::getenv_a::<16>(c"VGPU_WSI_SHARED") {
+        Some(s) => s
+            .as_bytes()
+            .first()
+            .is_some_and(|&b| b != b'0'),
+        None => os::reg_dword(c"WsiShared", 1) != 0,
+    };
+
+    let cfg = VgpuConfig::from_raw(
+        scanout_blob,
+        blt_pipeline_raw,
+        blt_early_flush,
+        blt_persistent_map,
+        blt_avx2,
+        fb_async,
+        linear_backbuffer,
+        tear_check,
+        stats_every_raw,
+        wsi_shared,
+    );
+
+    tr_log!(
+        "vgpu: scanout mode {}",
+        if cfg.scanout_blob { "blob (GPU)" } else { "framebuffer copy" }
+    );
+    tr_log!("vgpu: blt presents pipelined depth {}", cfg.blt_pipeline);
+    tr_log!(
+        "vgpu: blt early flush {}",
+        if cfg.blt_early_flush { "on" } else { "off" }
+    );
+    tr_log!(
+        "vgpu: blt persistent map {}",
+        if cfg.blt_persistent_map { "on" } else { "off" }
+    );
+    if let Some(on) = cfg.linear_backbuffer {
+        tr_log!(
+            "vgpu: linear backbuffer forced {}",
+            if on { "on" } else { "off" }
+        );
+    }
+    tr_log!(
+        "vgpu: WSI shared back buffers {}",
+        if cfg.wsi_shared { "on" } else { "off (CPU upload path)" }
+    );
+    cfg
+}
+
+#[cfg(not(target_os = "windows"))]
+fn load() -> VgpuConfig {
+    VgpuConfig::defaults()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blt_pipeline_clamps_to_staging_ring_depth() {
+        assert_eq!(VgpuConfig::clamp_blt_pipeline(0), 0);
+        assert_eq!(VgpuConfig::clamp_blt_pipeline(1), 1);
+        assert_eq!(VgpuConfig::clamp_blt_pipeline(2), 2);
+        assert_eq!(VgpuConfig::clamp_blt_pipeline(3), 2);
+        assert_eq!(VgpuConfig::clamp_blt_pipeline(100), 2);
+        // A negative REG_DWORD (seen as i32) clamps to 0 like the old loader.
+        assert_eq!(VgpuConfig::clamp_blt_pipeline(0xFFFF_FFFF), 0);
+    }
+
+    #[test]
+    fn stats_every_clamps_to_default() {
+        assert_eq!(VgpuConfig::clamp_stats_every(None), 600);
+        assert_eq!(VgpuConfig::clamp_stats_every(Some(0)), 600);
+        assert_eq!(VgpuConfig::clamp_stats_every(Some(1)), 600);
+        assert_eq!(VgpuConfig::clamp_stats_every(Some(-7)), 600);
+        assert_eq!(VgpuConfig::clamp_stats_every(Some(2)), 2);
+        assert_eq!(VgpuConfig::clamp_stats_every(Some(1000)), 1000);
+    }
+
+    #[test]
+    fn from_raw_applies_clamps_and_preserves_fields() {
+        let c = VgpuConfig::from_raw(
+            true,
+            9,
+            false,
+            false,
+            false,
+            false,
+            Some(true),
+            true,
+            Some(1),
+            false,
+        );
+        assert_eq!(c.blt_pipeline, 2);
+        assert_eq!(c.stats_every, 600);
+        assert!(c.scanout_blob && c.tear_check);
+        assert!(!c.blt_early_flush && !c.blt_persistent_map && !c.blt_avx2 && !c.fb_async);
+        assert_eq!(c.linear_backbuffer, Some(true));
+        assert!(!c.wsi_shared);
+        let d = VgpuConfig::from_raw(
+            false,
+            2,
+            true,
+            true,
+            true,
+            true,
+            None,
+            false,
+            None,
+            true,
+        );
+        assert_eq!(d, VgpuConfig::defaults());
+    }
+
+    #[test]
+    fn defaults_match_documented_knobs() {
+        let d = VgpuConfig::defaults();
+        assert!(!d.scanout_blob);
+        assert_eq!(d.blt_pipeline, 2);
+        assert!(d.blt_early_flush);
+        assert!(d.blt_persistent_map);
+        assert!(d.blt_avx2);
+        assert!(d.fb_async);
+        assert_eq!(d.linear_backbuffer, None);
+        assert!(!d.tear_check);
+        assert_eq!(d.stats_every, 600);
+        assert!(d.wsi_shared);
+    }
+
+    #[test]
+    fn config_loads_once() {
+        let a = config();
+        let b = config();
+        assert!(core::ptr::eq(a, b));
+        assert_eq!(*a, *b);
+    }
+}

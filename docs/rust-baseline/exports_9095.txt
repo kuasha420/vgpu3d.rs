@@ -1,0 +1,5 @@
+[Ordinal/Name Pointer] Table -- Ordinal Base 1
+	          Ordinal   Hint Name
+	[   0] +base[   1]  0000 OpenAdapter10_2
+	[   1] +base[   2]  0001 OpenAdapter12
+

@@ -1,0 +1,11 @@
+[package]
+name = "vgpu3d-dcompshim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Rust port of src/umd/dcompshim — per-application dcomp.dll proxy (CDLL dcomp.dll)"
+
+[lib]
+name = "dcomp"
+crate-type = ["cdylib"]

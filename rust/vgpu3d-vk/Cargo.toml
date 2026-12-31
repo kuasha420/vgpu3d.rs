@@ -1,0 +1,9 @@
+[package]
+name = "vgpu3d-vk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Bindgen Vulkan 1.4 core types/constants for the Rust vgpu3d tools (no loader)"
+
+[dependencies]

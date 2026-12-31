@@ -1,0 +1,14 @@
+[package]
+name = "vgpu3d-umd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "vgpu3d D3D10/11/12 UMD (vgpu_d3d11.dll): Rust backend + Triton C DDI objects"
+
+[lib]
+name = "vgpu_d3d11"
+crate-type = ["cdylib"]
+
+[dependencies]
+vgpu3d-abi = { path = "../vgpu3d-abi" }

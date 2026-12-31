@@ -1,0 +1,5 @@
+52864ce1b0899c5e5d43b151ddd28e64  out/kmd3d/viogpu3d.sys
+6e86458e392805ca8f2d37e482017842  out/umd3d-9091/vgpu_d3d11.dll
+b7742fbf739551f1cbb3fc4fd295fa75  out/triton-venus-9087/vulkan_virtio.dll
+fbcd7e8b48078751357f0df4e682bea4  out/dxvk/dxvk_d3d11.dll
+07a07d328acc7063c79732a6733fb1fb  out/dxvk/dxvk_dxgi.dll
