@@ -2,7 +2,7 @@
 
 # vgpu3d.rs
 
-### Rust rewrite of vgpu3d — hardware 3D acceleration for Windows 11 VMs on QEMU/KVM, delivered over RDP
+### Rust rewrite of vgpu3d — hardware 3D acceleration for Windows 11 VMs on QEMU/KVM, compatible with RDP
 
 **Vulkan 1.4 · Direct3D 9 / 10 / 11 / 12 · OpenGL 4.6 · OpenCL 3.0** on `virtio-gpu` (Venus).<br>
 No GPU passthrough, no second card, no vGPU licence. The host keeps its desktop.
@@ -20,15 +20,15 @@ No GPU passthrough, no second card, no vGPU licence. The host keeps its desktop.
 ## What this is
 
 `vgpu3d` is a virtual GPU stack that gives a Windows 11 guest real hardware 3D
-acceleration through the host's existing GPU (KVM `virtio-gpu` + Mesa Venus), with the
-desktop used over RDP.
+acceleration through the host's existing GPU (KVM `virtio-gpu` + Mesa Venus), and is
+compatible with RDP sessions.
 
 `vgpu3d.rs` is the **Rust rewrite of the vgpu3d user-mode display driver** and its
 tooling, with the performance and stability work on top:
 
 - The **UMD (`vgpu_d3d11.dll`) is written in Rust** — the old C backend is retired from
   the build. The Rust UMD exports the same 45 functions as the C baseline.
-- **RDP 3D acceleration**: 125 Hz DWM composition, pipelined D3D11 blt/flip present,
+- **RDP-compatible 3D acceleration**: 125 Hz DWM composition, pipelined D3D11 blt/flip present,
   shared-texture Vulkan WSI that bypasses the CPU readback, a fixed OpenGL/Zink tear
   path, and crash-free session transitions.
 - **Measured performance**: D3D11 flip present 30 FPS (upstream baseline) → **~1,400 FPS**;
@@ -102,10 +102,11 @@ throughput, uncapped present and `vkcube`.
 
 ---
 
-## 3D acceleration on RDP
+## RDP compatibility
 
-The guest desktop is composed by `dwm.exe` on the virtual GPU; the RDP server captures
-that composed desktop.
+3D acceleration runs on the guest GPU regardless of how the desktop is viewed. In an RDP
+session the guest desktop is composed by `dwm.exe` on the virtual GPU, and the RDP server
+captures that composed desktop.
 
 ```
 app (D3D11/D3D12/Vulkan/GL/CL)
@@ -118,7 +119,7 @@ viogpu3d.sys (KMD) — virtio-gpu command queue, CpuBltTo scanout
 dwm.exe compose @ 125 Hz  ──►  RDP capture / display
 ```
 
-RDP-specific work:
+What was done to make 3D acceleration work with RDP:
 
 - **Present path** — the UMD serves the DWM/RDP blt-present model with an async worker
   ring and the flip-model path for uncapped clients; `CTX_LOCK` is held only for
