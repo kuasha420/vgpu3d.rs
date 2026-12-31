@@ -229,6 +229,11 @@ tests/      ABI layout and probe tests
 tools/      host and Windows helper scripts
 ```
 
+## How this was built
+
+Coding, performance work and qualification were done primarily with
+**DeepSeek V4.1 Flash 1214**, with **Gemini Neon** as secondary opinion critic.
+
 ## Licence
 
 vgpu3d.rs is released under the **MIT + No Capture License (MITNC-1.1)** — an MIT-style
