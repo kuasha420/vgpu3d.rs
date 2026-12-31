@@ -10,7 +10,7 @@ No GPU passthrough, no second card, no vGPU licence. The host keeps its desktop.
 ![Guest: Windows 11 x64](https://img.shields.io/badge/guest-Windows%2011%20x64-0078D6?logo=windows11&logoColor=white)
 ![Host: QEMU/KVM](https://img.shields.io/badge/host-QEMU%2FKVM-FF6600?logo=qemu&logoColor=white)
 ![UMD: Rust](https://img.shields.io/badge/UMD-Rust-dea584?logo=rust&logoColor=white)
-![Release](https://img.shields.io/badge/release-1.0.26361.9126-brightgreen)
+![Release](https://img.shields.io/badge/release-1.0.26361.9127-brightgreen)
 [![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)
 
 </div>
@@ -53,7 +53,7 @@ Test platform: AMD Ryzen 7 9700X with integrated RDNA2 GPU (Mesa RADV / Venus), 
 
 ### Against the upstream baseline (`1.0.26361.9004`)
 
-| Benchmark | API | Upstream `9004` | Current (`1.0.26361.9126` class) | Gain |
+| Benchmark | API | Upstream `9004` | Current (`1.0.26361.9127` class) | Gain |
 |---|---|---:|---:|---:|
 | `win32_dwm_flush` (DWM composition) | Win32 | 32.2 FPS | **125.9 FPS** (125–126) | 3.9× |
 | `d3d11_3d_flip_720p` (flip present) | D3D11 | 29.7 FPS | **~1,400 FPS** (quiet rerun 1,450.7 / 1,423.0) | ~47× |
@@ -77,6 +77,7 @@ Full tables: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 | P4 shared-texture WSI | 9125 | `vkcube` MAILBOX / IMMEDIATE | 526.8 → **794.5 / 785.0** (+51 % / +49 %); 543.6 → **751.0 / 885.4** (+38 % / +63 %) |
 | OpenGL tear fix (`minImageCount` clamp) | 9125 | P2 tear check, GL mode | 0 torn / 0 corrupt (was 1–2 tears per ~100 frames) |
 | Round-2 soundness/concurrency fixes | 9126 | P1 / P2 / RDP multi-res | dwm 125.86 / flip 1400.71, fence 23.6 / 23.0 µs, torn 0 / corrupt 0, RDP 100 % non-black |
+| Phase A blt SIMD — resolved kernels, AVX2 swizzle, fused 1-pass WC copy+swizzle, NT stores behind `BltNtStore` | 9127 | copy/swizzle microbench; `vkcube`; P1 / P2 | 800×600 cold copy **−20 % time / +25 % GB/s**; RGBA swizzle warm **−18–31 %**, cold −13–18 %; fused 1-pass **1.23–1.28×** vs two-pass; NT stores 1.4–1.9× slower → default OFF; dwm 125.11/125.09, flip 1326.09/1350.90, `vkcube` 695.8 / 719.8, torn 0 / corrupt 0 |
 
 Present-path headroom (Phase 7/8 profiling, 720p): flip clear p50 **0.514 ms** (1,713 FPS),
 blt clear **1.022 ms** (904 FPS), 1080p blt **3.743 ms** (263 FPS). Under RDP the 2D desktop
@@ -91,7 +92,9 @@ throughput, uncapped present and `vkcube`.
 - **Blt-present pipelining** — depth-2 pipeline on flip-model swapchains, 3-slot staging
   ring, persistent map, early `Flush` overlapping GPU copy and CPU copy.
 - **AVX2 staging copy** — runtime-detected 256-bit streaming copy for write-combined GPU
-  memory (4 KiB–16 MiB, registry kill-switch `BltAvx2=0`), CRT `memcpy` fallback.
+  memory (4 KiB–16 MiB, registry kill-switch `BltAvx2=0`), CRT `memcpy` fallback; AVX2
+  256-bit swizzle and a fused one-pass copy+swizzle path for WC surfaces. Non-temporal
+  stores are available behind `BltNtStore` (default off; measured slower).
 - **P4 shared-texture WSI** — the Vulkan swapchain projects the backbuffer as a shared
   texture through the UMD, so Venus presents from the client image directly and the
   `CopyImageToBuffer` + `UpdateSubresource` readback round trip is gone (`path=shared`,
@@ -163,9 +166,9 @@ Quality gates enforced on every build:
   `unwrap_used`, `expect_used`, `indexing_slicing` gates; raw-pointer helpers are
   `unsafe fn` with documented preconditions.
 - Unsafe budget tracked per file (`rust/unsafe-budget.txt`, `docs/RUST-UNSAFE-AUDIT.md`):
-  405 blocks / 366 unsafe functions / 3 unsafe impls across 54 files (generated ABI
+  432 blocks / 375 unsafe functions / 3 unsafe impls across 54 files (generated ABI
   reported separately).
-- Host tests: abi 3, umd 54, xtask 6; clippy clean for `x86_64-pc-windows-gnu`.
+- Host tests: abi 3, umd 61, xtask 6; clippy clean for `x86_64-pc-windows-gnu`.
 - **64-bit Rust UMD**: `vgpu_d3d11_32.dll` stays on the legacy C backend for WOW64
   processes; the x64 Rust DLL is never loaded there.
 
@@ -184,9 +187,11 @@ Each release ships only after the guest gate suite passes on a real Windows 11 V
 - **RDP multi-resolution** 1920×1080 → 1920×1129 → 1920×1080 non-black image checks;
   OutputDebugString audit for adapter re-enum/reopen; **Altium 3D** smoke check.
 
-Last qualified build: **`1.0.26361.9126`** — full bundle PASS (`results/20261231_step_9126_full7`),
-RDP multi-res 100 % non-black, ODS 0 re-enum / 0 reopen, R3 24/24 and 72/72,
-0 App 1000/1001, 0 TDR, 0 new dumps. Rollback package on the guest: `pkg_9125`.
+Last qualified build: **`1.0.26361.9127`** — gate bundle PASS with the known single-frame
+R4 UI-capture transient (standalone R4 reruns 4/5 PASS, 21/21 non-black); RDP multi-res
+100 % non-black, ODS 0 re-enum / 0 reopen, R3 24/24 and 72/72, 0 App 1000/1001,
+0 TDR, 0 new dumps; `vkcube` 695.8 / 719.8 FPS. Rollback package on the guest:
+`pkg_9126`.
 Qualification records: [docs/RUST-PARITY-REPORT.md](docs/RUST-PARITY-REPORT.md),
 [docs/RUST-REVIEW-RESOLUTION-2.md](docs/RUST-REVIEW-RESOLUTION-2.md),
 [docs/RUST-PLAN.md](docs/RUST-PLAN.md).

@@ -885,16 +885,17 @@ pub unsafe extern "C" fn vgpuBltSource(
                 };
                 if swizzle {
                     if two_pass {
-                        if crate::simd::copy_rows(
+                        // Fused one-pass streaming copy + swizzle on
+                        // write-combined sources (falls back to copy then
+                        // in-place swizzle when the CPU lacks SSE4.1/AVX2).
+                        crate::simd::copy_swizzle_rows(
                             dst_bytes,
                             row_bytes,
                             src_bytes,
                             pitch,
                             row_bytes,
                             height,
-                        ) {
-                            crate::simd::swizzle_rgba_bgra_in_place(dst_bytes);
-                        }
+                        );
                     } else {
                         crate::simd::swizzle_rows(
                             dst_bytes,

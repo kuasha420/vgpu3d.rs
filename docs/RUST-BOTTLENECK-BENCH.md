@@ -228,3 +228,43 @@ runners in `probes/`, `run_probes.py`, `run_session.py`, `analyze.py`.
 
 Guest left on 1.0.26361.9110, DEV=OK, RDP open, DWMFRAMEINTERVAL=8, Scanout=blob, no
 active tests, no leftover sessions, zero App 1000 / TDR since the run window.
+
+## Phase A kernels — guest microbench and 9127 decision
+
+Date: 2026-12-31. Guest build under test during end-to-end checks 9127
+(`9FBCC62E…`); CPU microbench runs the exact 9126/9127 kernels in a standalone
+guest probe (`phaseA_bench/probe_phaseA.cpp`, workspace) against a D3D11
+staging texture mapped via DXVK, same method as `probe_cpucopy` but with the
+row-copy/swizzle kernels and 800×600 / 1080p / 1440p. Session-0 QGA run,
+`VGPU_HOST_MEMORY` unset (cached), Ryzen 7 9700X 4-vCPU guest, p50 µs
+(payload GB/s), warm = repeat on mapped frame, cold = GPU Copy + Map per
+iteration.
+
+| size | BGRA copy old 9126 w/c | BGRA copy 9127 AVX2 w/c | BGRA copy NT w/c | RGBA swz old SSSE3 w/c | RGBA swz 9127 AVX2 w/c | RGBA swz NT w/c | fused AVX2 w/c |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 800×600 | 27.2 (70.6) / 69.9 (27.5) | 26.9 (71.4) / 55.8 (34.4) | 61.3 (31.3) / 92.2 (20.8) | 34.8 (55.2) / 65.8 (29.2) | 26.6 (72.2) / 55.6 (34.5) | 61.5 (31.2) / 90.5 (21.2) | 26.2 (73.3) / 56.2 (34.2) |
+| 1920×1080 | 103.4 (80.2) / 250.4 (33.1) | 103.2 (80.4) / 252.3 (32.9) | 180.0 (46.1) / 395.6 (21.0) | 135.3 (61.3) / 284.7 (29.1) | 106.6 (77.8) / 248.2 (33.4) | 182.1 (45.5) / 405.9 (20.4) | 107.4 (77.2) / 255.0 (32.5) |
+| 2560×1440 | 314.4 (46.9) / 502.1 (29.4) | 302.6 (48.7) / 481.5 (30.6) | 327.9 (45.0) / 708.4 (20.8) | 366.3 (40.3) / 567.1 (26.0) | 294.1 (50.1) / 503.8 (29.3) | 327.1 (45.1) / 709.1 (20.8) | 304.8 (48.4) / 472.3 (31.2) |
+
+- `copy_rows` total-bytes resolution fixes the narrow cliff: 800×600 cold copy
+  −20% time (+25% GB/s); 960×1080 and other sub-1024 px widths share the path
+  (unit-tested, padded 256 B pitch included).
+- 256-bit AVX2 swizzle: warm −18–31%, cold −13–18% vs SSSE3 at all sizes.
+- Fused one-pass AVX2 vs two-pass AVX2 (`copy + in-place swizzle`) cold:
+  800×600 56.2 vs 70.5 µs, 1080p 255.0 vs 314.8, 1440p 472.3 vs 604.3
+  (1.23–1.28×); vs copy-SSE41 + SSSE3 (82.5 / 362.0 / 683.2) 1.42–1.53×.
+  The production host runs cached (`VGPU_HOST_MEMORY` unset), so fused path
+  is for write-combined hosts; correctness is unit-tested byte-for-byte.
+- NT stores are uniformly slower: copy cold 1080p 252→396 µs (1.57× slower),
+  swizzle 248→406 µs (1.64×), 1440p 482→708 / 504→709 µs (1.47×/1.41×),
+  800×600 56→92 µs (1.65×); warm also 1.4–1.9× slower. `BltNtStore` stays
+  default OFF; env/registry knob available.
+- End-to-end `vgpu_bench` A/B (1 trial each, host load 4–6): default vs
+  `VGPU_BLT_NT_STORE=1` vs `BltAvx2=0` — flip 1300/1376/1194, 1376/1331,
+  1356 FPS; blt 719/526, 739/616, 705 FPS; no NT win and no AVX2-off signal
+  beyond noise (720p BGRA rows ≥4096 B so no cliff; BGRA skips swizzle).
+  P1 9127 full1 vs 9126 full7: dwm 125.11/125.09 vs 125.86/125.89, flip
+  1326.09/1350.90 vs 1400.71/1154.96, fence 23.29/22.94 vs 23.64/23.01 µs.
+- Raw data/scripts: workspace `phaseA_bench/` (`probe_phaseA.cpp/.exe`,
+  `raw_micro/probe_phaseA_t1.txt`, `run_phaseA_micro.py`, `run_bench_ab.py`,
+  `ab_def/`, `ab_nt/`, `ab_noavx/`).

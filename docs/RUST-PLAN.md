@@ -706,3 +706,57 @@ items are in `docs/RUST-REVIEW-RESOLUTION-2.md`; parity summary in
   guards reset/shutdown/start/clean-boot and every RDP/VNC login attempt.
 - Remaining: P5 true-flip spike, 48 h soak (skipped), push/archive (not done;
   `main` `52bbf7f` untouched, upstream/ untouched).
+
+## Stage 9 (follow-on) — Phase A blt SIMD shipped as `1.0.26361.9127`
+
+Phase A (#1/#2/#3) of `rust-perf-options.md` is implemented, measured, and
+shipped as `1.0.26361.9127` on branch `vgpu3d.rs` (code commit `29e8d60`,
+release INF/docs commit). Summary:
+
+- #1: `simd.rs` resolves `CopyKernel`/`SwizzleKernel` once per row block
+  (`resolve_copy_kernel` / `resolve_swizzle_kernel`), uses total bytes
+  `rows*row_bytes` for the AVX2 4 KiB–16 MiB threshold (narrow <1024 px windows
+  now get AVX2 instead of per-row CRT memcpy), hoists feature/config checks
+  out of loops, and adds a contiguous single-call fast path to
+  `swizzle_rows`/`swizzle_rows_in_place`.
+- #2: 256-bit `swizzle_row_avx2`/`swizzle_row_avx2_in_place`
+  (`_mm256_shuffle_epi8`, 2× unrolled 64 B/16 px, 8/4/scalar tails, runtime
+  avx2→ssse3→scalar) + fused one-pass `MOVNTDQA+PSHUFB`
+  (`copy_swizzle_row_avx2_wc`/`copy_swizzle_row_sse41_wc`) wired into
+  `blt.rs` via `simd::copy_swizzle_rows`.
+- #3: NT-store variants (`copy_avx2_nt`, `swizzle_row_avx2_nt`,
+  `_mm256_stream_si256`, dst 32-byte head peel, single `_mm_sfence` per block,
+  total ≥ 1 MiB) behind `VgpuConfig.blt_nt_store` (`BltNtStore` /
+  `VGPU_BLT_NT_STORE`). Guest microbench shows NT is 1.4–1.9× slower at all
+  sizes (800×600 / 1080p / 1440p; copy and swizzle, warm and cold), so
+  `BLT_NT_STORE_DEFAULT = false` and the knob stays as an experiment/rollback
+  switch.
+- Microbench (guest probe, p50 µs): 800×600 BGRA cold copy 69.9→55.8 µs
+  (+25% GB/s); RGBA swizzle 1080p warm 135.3→106.6 µs, cold 284.7→248.2 µs;
+  1440p warm 366.3→294.1 µs, cold 567.1→503.8 µs; fused AVX2 vs two-pass
+  AVX2 1.23–1.28× faster.
+- Unit tests: 61/61 host `vgpu3d-umd` tests pass; clippy windows-gnu
+  `--all-targets -D warnings` clean; `SKIP_BUILD=1 build/rust_ci.sh` clean;
+  unsafe budget regenerated (54 files, 432 blocks / 375 unsafe fns / 3 impls,
+  generated ABI 2415/2459); `build/check_patches.sh` → `patches ok`.
+- Build/deploy: UMD `out/umd3d-9127/vgpu_d3d11.dll` 614,400 B md5
+  `9FBCC62E9CB9BC8B1C49D70681F701DA` built with
+  `VGPU_TRITON_SRC=out/triton-mesa-p4`; 45 exports (count unchanged); Venus
+  `0310ABA6…`, KMD `151117E9…`, DXVK `FBCD7E8B…`/`07A07D32…` unchanged; INF
+  `DriverVer=12/31/2026,1.0.26361.9127`, `pkg_9127` = `pkg_9126` + UMD/INF,
+  signed, installed as `oem31.inf`; `pkg_9126` (`oem30.inf`) rollback;
+  `tests/common.py` pins 9127 + UMD md5.
+- Gates: `results/20261231_step_9127_full1` — R1,R2,R3,R5,R6,P1,P2 PASS; R4
+  single-frame DSH-label UI-capture transient (known harness flake), standalone
+  R4 PASS ×2 (`r4rerun4/5`). P1 dwm 125.11/125.09, flip 1326.09/1350.90, fence
+  p50 23.29/22.94 µs (9126 full7: 125.86/125.89, 1400.71/1154.96, 23.64/23.01);
+  P2 supported torn 0 / corrupt 0; R3 24/24 + 72/72, zero crashes/restarts/TDR;
+  R2 0 App 1000/1001/TDR/new dumps; R6 rc=0 wall 81 s, shell_oom 0, new_dumps
+  []. `full2` discarded due host vLLM contention (QGA timeout; no driver/TDR/
+  crash events). RDP multi-res 100% non-black all 3 cycles; ODS 434 lines,
+  0 adapter re-enum/reopen/QRI-fail/OpenResource-fail; `sharetest` PASS.
+  vkcube pm0 695.8 / pm1 719.8 FPS (P4 gains retained).
+- Remaining: Phase B (#4 event-driven fence, #5 hysteresis/skip flush), Phase
+  C (#6/#7 dirty rects), Phase D (#10 target-cpu, #9, #11, #8); P5 true-flip,
+  48 h soak (skipped), push/archive (not done; `main` `52bbf7f` untouched,
+  `upstream/` untouched).

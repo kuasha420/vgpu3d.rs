@@ -187,3 +187,41 @@ built with `VGPU_TRITON_SRC=out/triton-mesa-p4` (private P4 tree, m1 +
   `out/triton-mesa-base`; p4-wsi applies on m1 and reproduces
   `out/triton-mesa-p4`; dxvk patch matches upstream v3.1.1). Upstream dirty
   WIP tree reported read-only and untouched.
+
+## Phase A blt SIMD — shipped as 1.0.26361.9127
+
+Phase A (#1/#2/#3) of `rust-perf-options.md` is implemented in
+`simd.rs`/`blt.rs`/`config.rs` (commit `29e8d60`; INF/docs release commit):
+
+- **#1 resolved kernels / cliff fix:** `copy_rows`, `swizzle_rows`,
+  `swizzle_rows_in_place` pick `CopyKernel`/`SwizzleKernel` once per block;
+  AVX2 window is applied to total `rows*row_bytes` (narrow <1024 px windows
+  take AVX2), all feature/config probes hoisted, contiguous fast path added.
+- **#2 AVX2 swizzle + fused WC:** 256-bit `vpshufb` 2× unrolled swizzle
+  (in-place too) with avx2→ssse3→scalar dispatch; `copy_swizzle_rows` fuses
+  `MOVNTDQA + PSHUFB` one pass for write-combined sources, wired into the blt
+  source swizzle branch (fallback copy + in-place swizzle preserved).
+- **#3 NT stores:** `_mm256_stream_si256` copy/swizzle variants with aligned
+  dst peel and one `_mm_sfence` per block for ≥1 MiB, behind `BltNtStore` /
+  `VGPU_BLT_NT_STORE`. Guest microbench (`phaseA_bench`, 800×600/1080p/1440p,
+  BGRA/RGBA, warm/cold): NT is 1.4–1.9× slower everywhere (1080p copy cold
+  252→396 µs, swizzle 248→406 µs; 1440p 482→708 / 504→709; 800×600 56→92), so
+  default stays **OFF**; real-UMD `vgpu_bench` A/B (NT off/on, `BltAvx2=0`)
+  confirms no NT win (flip/blt within host-load noise).
+- **Wins (guest microbench, p50 µs):** 800×600 cold copy 69.9→55.8 (+25%
+  GB/s); RGBA swizzle warm 34.8→26.6 (800×600), 135.3→106.6 (1080p),
+  366.3→294.1 (1440p) = −18–31%; cold 65.8→55.6, 284.7→248.2, 567.1→503.8 =
+  −13–18%; fused AVX2 vs two-pass AVX2 1.23–1.28× (1080p 255.0 vs 314.8 µs,
+  1440p 472.3 vs 604.3).
+- **Verification:** 61/61 host unit tests, clippy `--all-targets -D warnings`
+  clean, `SKIP_BUILD=1 build/rust_ci.sh` clean, unsafe budget/audit regenerated
+  (54 files, 432 blocks / 375 unsafe fns / 3 impls, generated ABI 2415/2459),
+  `check_patches.sh` ok. `results/20261231_step_9127_full1`: R1,R2,R3,R5,R6,
+  P1,P2 PASS (R4 single-frame DSH-label UI-capture transient → standalone R4
+  PASS ×2 `r4rerun4/5`; `full2` discarded due host vLLM contention causing
+  QGA timeouts, no driver/TDR/crash events). RDP multi-res 100% non-black
+  (1920×1080→1920×1129→1920×1080), ODS 434 lines with 0 re-enum / 0 reopen /
+  0 QRI-fail / 0 OpenResource-fail, `sharetest` PASS; vkcube pm0 695.8 / pm1
+  719.8 FPS (P4 gains retained). Detailed tables in
+  `docs/RUST-PARITY-REPORT.md` (Step 9127) and `docs/RUST-BOTTLENECK-BENCH.md`
+  (Phase A kernels).

@@ -50,7 +50,7 @@ vgpu3d-umd/src/kmt.rs 51 14 0
 vgpu3d-umd/src/lib.rs 6 4 0
 vgpu3d-umd/src/os.rs 11 2 2
 vgpu3d-umd/src/scanout.rs 0 1 0
-vgpu3d-umd/src/simd.rs 11 4 0
+vgpu3d-umd/src/simd.rs 38 13 0
 vgpu3d-umd/src/staging.rs 8 3 0
 vgpu3d-umd/src/stats.rs 7 5 0
 vgpu3d-umd/src/tearcheck.rs 13 2 0

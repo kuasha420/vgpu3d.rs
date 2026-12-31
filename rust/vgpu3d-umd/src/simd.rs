@@ -5,11 +5,16 @@
 //!   * SSE4.1 `MOVNTDQA` path for write-combined device memory, selected at
 //!     runtime only when the environment says Venus mapped the device memory
 //!     write-combined (`VGPU_HOST_MEMORY=write-combined`).
-//!   * SSSE3 `pshufb` swizzle for 4-pixel groups, scalar tail.
-//!   * Same fallbacks when the CPU lacks the feature or memory is cached.
-//!   * AVX2 bulk copy for cached host-visible staging memory (4 KiB..16 MiB):
-//!     measured 1.6x faster than the CRT memcpy on GPU-written staging
-//!     textures in this VM (Phase 8); plain memcpy elsewhere.
+//!   * AVX2 256-bit bulk copy for cached host-visible staging memory
+//!     (4 KiB..16 MiB, threshold applied to the *total* bytes of a row block,
+//!     resolved once before the row loop).
+//!   * AVX2 256-bit `vpshufb` swizzle, falling back to SSSE3 `pshufb`, then a
+//!     scalar tail.
+//!   * Fused one-pass `MOVNTDQA + PSHUFB` copy-and-swizzle for write-combined
+//!     sources (avoiding the second DRAM pass of copy-then-in-place-swizzle).
+//!   * Optional non-temporal `_mm256_stream_si256` stores behind the
+//!     `BltNtStore` / `VGPU_BLT_NT_STORE` kill switch for large transfers
+//!     (>= 1 MiB), with a single `_mm_sfence()` at the end of the call.
 //!
 //! The public API is safe-slice based (`&[u8]` / `&mut [u8]` with explicit
 //! per-row strides); only the `#[target_feature]` kernels contain pointer
@@ -23,6 +28,43 @@ use std::sync::OnceLock;
 const HOST_MEMORY_UNKNOWN: u8 = 0;
 const HOST_MEMORY_CACHED: u8 = 1;
 const HOST_MEMORY_UNCACHED: u8 = 2;
+
+/// Smallest and largest total byte counts for the AVX2 bulk kernels.
+const AVX2_MIN_BYTES: usize = 4096;
+const AVX2_MAX_BYTES: usize = 16 << 20;
+/// Non-temporal stores are only used for transfers of at least 1 MiB.
+const NT_MIN_BYTES: usize = 1 << 20;
+
+/// Copy kernel selected once per call/row block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CopyKernel {
+    /// Streaming (MOVNTDQA) loads from write-combined GPU memory.
+    Sse41Wc,
+    /// AVX2 cached load/store copy.
+    Avx2,
+    /// AVX2 copy with non-temporal stores to the destination.
+    Avx2Nt,
+    /// Plain slice copy.
+    Slice,
+}
+
+/// Swizzle kernel selected once per call/row block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SwizzleKernel {
+    Avx2,
+    Avx2Nt,
+    Ssse3,
+    Scalar,
+}
+
+/// Fused copy+swizzle kernel selected once per row block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FusedKernel {
+    Avx2Wc,
+    Sse41Wc,
+    /// Fallback: copy rows then swizzle rows in place.
+    TwoPass,
+}
 
 /// Latch of Venus' `VGPU_HOST_MEMORY` value (UNKNOWN / CACHED / UNCACHED).
 /// Venus publishes the variable after creating its first device, so an unset
@@ -85,6 +127,83 @@ fn avx2_copy_enabled() -> bool {
     crate::config::config().blt_avx2
 }
 
+/// `HKLM\SOFTWARE\vgpu BltNtStore` / `VGPU_BLT_NT_STORE` enables non-temporal
+/// destination stores for large blt copies/swizzles. Default off.
+fn nt_store_enabled() -> bool {
+    crate::config::config().blt_nt_store
+}
+
+/// Pure kernel selection for a copy of `len` bytes (total bytes across the
+/// row block, not a single row), so it can be unit tested without touching
+/// the process environment.
+fn resolve_copy_kernel(
+    len: usize,
+    sse41: bool,
+    uncached: bool,
+    avx2_enabled: bool,
+    avx2: bool,
+    nt_store: bool,
+) -> CopyKernel {
+    if sse41 && uncached {
+        CopyKernel::Sse41Wc
+    } else if avx2_enabled && avx2 && (AVX2_MIN_BYTES..=AVX2_MAX_BYTES).contains(&len) {
+        if nt_store && len >= NT_MIN_BYTES {
+            CopyKernel::Avx2Nt
+        } else {
+            CopyKernel::Avx2
+        }
+    } else {
+        CopyKernel::Slice
+    }
+}
+
+/// Pure kernel selection for an RGBA→BGRA swizzle of `len` bytes.
+fn resolve_swizzle_kernel(
+    len: usize,
+    avx2: bool,
+    ssse3: bool,
+    nt_store: bool,
+) -> SwizzleKernel {
+    if avx2 {
+        if nt_store && len >= NT_MIN_BYTES {
+            SwizzleKernel::Avx2Nt
+        } else {
+            SwizzleKernel::Avx2
+        }
+    } else if ssse3 {
+        SwizzleKernel::Ssse3
+    } else {
+        SwizzleKernel::Scalar
+    }
+}
+
+/// Pure kernel selection for the fused copy+swizzle path.
+fn resolve_fused_kernel(
+    len: usize,
+    avx2: bool,
+    sse41: bool,
+    uncached: bool,
+) -> FusedKernel {
+    if uncached && avx2 && len > 0 {
+        FusedKernel::Avx2Wc
+    } else if uncached && sse41 && len > 0 {
+        FusedKernel::Sse41Wc
+    } else {
+        FusedKernel::TwoPass
+    }
+}
+
+/// Orders the non-temporal stores emitted by the `*_nt` kernels before any
+/// later memory operation. Issued once per public row-block call.
+fn nt_fence() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `_mm_sfence` has no memory operands and is available on every
+    // x86_64 CPU; it only orders prior non-temporal stores.
+    unsafe {
+        _mm_sfence();
+    }
+}
+
 /// True when `buf_len` can hold `rows` rows of `row_bytes` bytes laid out at
 /// `stride` bytes per row (checked arithmetic, never panics).
 pub fn rows_fit(buf_len: usize, row_bytes: usize, stride: usize, rows: usize) -> bool {
@@ -101,6 +220,14 @@ pub fn rows_fit(buf_len: usize, row_bytes: usize, stride: usize, rows: usize) ->
         return false;
     };
     span <= buf_len
+}
+
+/// Plain slice copy for equal/min lengths without panicking on mismatches.
+fn copy_slice_plain(dst: &mut [u8], src: &[u8]) {
+    let n = dst.len().min(src.len());
+    if let (Some(d), Some(s)) = (dst.get_mut(..n), src.get(..n)) {
+        d.copy_from_slice(s);
+    }
 }
 
 /// `copy_avx2`: 64-byte-per-iteration unaligned AVX2 copy over equal-length
@@ -126,6 +253,48 @@ unsafe fn copy_avx2(dst: &mut [u8], src: &[u8]) {
         while n >= 32 {
             let a = _mm256_loadu_si256(s as *const __m256i);
             _mm256_storeu_si256(d as *mut __m256i, a);
+            d = d.add(32);
+            s = s.add(32);
+            n -= 32;
+        }
+        if n != 0 {
+            std::ptr::copy_nonoverlapping(s, d, n);
+        }
+    }
+}
+
+/// `copy_avx2_nt`: AVX2 copy with non-temporal stores. The destination is
+/// peeled to 32-byte alignment; the head and tail use ordinary stores.
+/// The caller emits one `_mm_sfence()` after the whole row block.
+#[target_feature(enable = "avx2")]
+unsafe fn copy_avx2_nt(dst: &mut [u8], src: &[u8]) {
+    let mut n = dst.len().min(src.len());
+    let mut d = dst.as_mut_ptr();
+    let mut s = src.as_ptr();
+    // SAFETY: dst/src are valid slices of at least `n` bytes and do not
+    // overlap; temporary store into `d` requires it aligned to 32 bytes,
+    // which the head peel provides; AVX2 is detected before the call.
+    unsafe {
+        let head = (32 - ((d as usize) & 31)) & 31;
+        if head != 0 {
+            let k = head.min(n);
+            std::ptr::copy_nonoverlapping(s, d, k);
+            d = d.add(k);
+            s = s.add(k);
+            n -= k;
+        }
+        while n >= 64 {
+            let a = _mm256_loadu_si256(s as *const __m256i);
+            let b = _mm256_loadu_si256(s.add(32) as *const __m256i);
+            _mm256_stream_si256(d as *mut __m256i, a);
+            _mm256_stream_si256(d.add(32) as *mut __m256i, b);
+            d = d.add(64);
+            s = s.add(64);
+            n -= 64;
+        }
+        while n >= 32 {
+            let a = _mm256_loadu_si256(s as *const __m256i);
+            _mm256_stream_si256(d as *mut __m256i, a);
             d = d.add(32);
             s = s.add(32);
             n -= 32;
@@ -180,9 +349,27 @@ unsafe fn copy_from_gpu_sse41(dst: &mut [u8], src: &[u8]) {
     }
 }
 
+/// Runs the copy kernel already resolved for the current transfer.
+/// `# Safety`-style contract: `kernel` must have been chosen by
+/// `resolve_copy_kernel` for a CPU whose features were actually detected.
+unsafe fn run_copy_kernel(kernel: CopyKernel, dst: &mut [u8], src: &[u8]) {
+    // SAFETY: the resolver only returns Sse41Wc/Avx2/Avx2Nt when the matching
+    // runtime feature check succeeded for this CPU; slices are valid for the
+    // requested copy lengths.
+    unsafe {
+        match kernel {
+            CopyKernel::Sse41Wc => copy_from_gpu_sse41(dst, src),
+            CopyKernel::Avx2 => copy_avx2(dst, src),
+            CopyKernel::Avx2Nt => copy_avx2_nt(dst, src),
+            CopyKernel::Slice => copy_slice_plain(dst, src),
+        }
+    }
+}
+
 /// Copies `src` into `dst` (`dst` at least as long as `src`). Streams from
 /// write-combined GPU memory when Venus reports it, uses AVX2 for cached
-/// staging sizes, and falls back to the standard copy otherwise.
+/// staging sizes (4 KiB..16 MiB), and falls back to the standard copy
+/// otherwise.
 pub fn copy_from_gpu(dst: &mut [u8], src: &[u8]) -> bool {
     let Some(d) = dst.get_mut(..src.len()) else {
         return false;
@@ -191,24 +378,29 @@ pub fn copy_from_gpu(dst: &mut [u8], src: &[u8]) -> bool {
     if len == 0 {
         return true;
     }
-    if have_sse41() && gpu_memory_uncached() {
-        // SAFETY: both slices have `len` bytes; feature detected above.
-        unsafe { copy_from_gpu_sse41(d, src) };
-    } else if avx2_copy_enabled()
-        && (4096..=(16 << 20)).contains(&len)
-        && have_avx2()
-    {
-        // SAFETY: both slices have `len` bytes; feature detected above.
-        unsafe { copy_avx2(d, src) };
-    } else {
-        d.copy_from_slice(src);
+    let kernel = resolve_copy_kernel(
+        len,
+        have_sse41(),
+        gpu_memory_uncached(),
+        avx2_copy_enabled(),
+        have_avx2(),
+        nt_store_enabled(),
+    );
+    // SAFETY: resolver checked the matching CPU feature for `kernel`; both
+    // slices have `len` bytes.
+    unsafe { run_copy_kernel(kernel, d, src) };
+    if kernel == CopyKernel::Avx2Nt {
+        nt_fence();
     }
     true
 }
 
 /// Copies `rows` rows of `row_bytes` from `src` (row stride `src_stride`) to
 /// `dst` (row stride `dst_stride`). Returns false if the strides/buffer sizes
-/// do not fit the requested rectangle.
+/// do not fit the requested rectangle. The copy kernel and all feature/config
+/// checks are resolved once before the row loop; the AVX2 size threshold uses
+/// the total bytes (`rows * row_bytes`), so narrow (< 1024 px) windows still
+/// take the AVX2 kernel.
 pub fn copy_rows(
     dst: &mut [u8],
     dst_stride: usize,
@@ -228,40 +420,54 @@ pub fn copy_rows(
     {
         return false;
     }
+    let Some(total) = rows.checked_mul(row_bytes) else {
+        return false;
+    };
+    let kernel = resolve_copy_kernel(
+        total,
+        have_sse41(),
+        gpu_memory_uncached(),
+        avx2_copy_enabled(),
+        have_avx2(),
+        nt_store_enabled(),
+    );
     if dst_stride == row_bytes && src_stride == row_bytes {
-        let Some(total) = rows.checked_mul(row_bytes) else {
-            return false;
-        };
         let Some(d) = dst.get_mut(..total) else {
             return false;
         };
         let Some(s) = src.get(..total) else {
             return false;
         };
-        return copy_from_gpu(d, s);
-    }
-    for y in 0..rows {
-        let Some(d_off) = y.checked_mul(dst_stride) else {
-            return false;
-        };
-        let Some(s_off) = y.checked_mul(src_stride) else {
-            return false;
-        };
-        let Some(d_end) = d_off.checked_add(row_bytes) else {
-            return false;
-        };
-        let Some(s_end) = s_off.checked_add(row_bytes) else {
-            return false;
-        };
-        let Some(d) = dst.get_mut(d_off..d_end) else {
-            return false;
-        };
-        let Some(s) = src.get(s_off..s_end) else {
-            return false;
-        };
-        if !copy_from_gpu(d, s) {
-            return false;
+        // SAFETY: resolver checked the matching CPU feature for `kernel`;
+        // both slices hold `total` bytes.
+        unsafe { run_copy_kernel(kernel, d, s) };
+    } else {
+        for y in 0..rows {
+            let Some(d_off) = y.checked_mul(dst_stride) else {
+                return false;
+            };
+            let Some(s_off) = y.checked_mul(src_stride) else {
+                return false;
+            };
+            let Some(d_end) = d_off.checked_add(row_bytes) else {
+                return false;
+            };
+            let Some(s_end) = s_off.checked_add(row_bytes) else {
+                return false;
+            };
+            let Some(d) = dst.get_mut(d_off..d_end) else {
+                return false;
+            };
+            let Some(s) = src.get(s_off..s_end) else {
+                return false;
+            };
+            // SAFETY: resolver checked the matching CPU feature for `kernel`;
+            // the row slices hold `row_bytes` bytes each.
+            unsafe { run_copy_kernel(kernel, d, s) };
         }
+    }
+    if kernel == CopyKernel::Avx2Nt {
+        nt_fence();
     }
     true
 }
@@ -322,9 +528,7 @@ unsafe fn swizzle_row_ssse3(dst: &mut [u8], src: &[u8]) {
     // loads/stores stay inside that range, and SSSE3 is detected before the
     // call. `i` advances by 4 pixels inside the packed 128-bit load/store.
     unsafe {
-        let mask = _mm_setr_epi8(
-            2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15,
-        );
+        let mask = _mm_setr_epi8(2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
         while i + 4 <= pixels {
             let v = _mm_loadu_si128(s.add(i) as *const __m128i);
             _mm_storeu_si128(d.add(i) as *mut __m128i, _mm_shuffle_epi8(v, mask));
@@ -347,9 +551,7 @@ unsafe fn swizzle_row_ssse3_in_place(buf: &mut [u8]) {
     // SAFETY: buf holds at least `pixels * 4` bytes; loads and stores access
     // the same in-bounds pixels (in-place swizzle), SSSE3 detected by caller.
     unsafe {
-        let mask = _mm_setr_epi8(
-            2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15,
-        );
+        let mask = _mm_setr_epi8(2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
         while i + 4 <= pixels {
             let v = _mm_loadu_si128(p.add(i) as *const __m128i);
             _mm_storeu_si128(p.add(i) as *mut __m128i, _mm_shuffle_epi8(v, mask));
@@ -363,8 +565,280 @@ unsafe fn swizzle_row_ssse3_in_place(buf: &mut [u8]) {
     }
 }
 
+/// 256-bit AVX2 RGBA→BGRA swizzle: 16 pixels (64 bytes, one cache line) per
+/// loop iteration (2x unrolled 32-byte shuffles), then an 8-pixel vector and a
+/// 4-pixel 128-bit/1-pixel scalar tail.
+#[target_feature(enable = "avx2")]
+unsafe fn swizzle_row_avx2(dst: &mut [u8], src: &[u8]) {
+    let pixels = dst.len().min(src.len()) / 4;
+    let d = dst.as_mut_ptr();
+    let s = src.as_ptr();
+    let mut i = 0usize;
+    // SAFETY: dst/src slices hold at least `pixels * 4` bytes; all unaligned
+    // loads/stores stay inside both slices and AVX2 was detected by the caller.
+    unsafe {
+        let mask = _mm256_setr_epi8(
+            2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15,
+            2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15,
+        );
+        while i + 16 <= pixels {
+            let off = i * 4;
+            let v0 = _mm256_loadu_si256(s.add(off) as *const __m256i);
+            let v1 = _mm256_loadu_si256(s.add(off + 32) as *const __m256i);
+            _mm256_storeu_si256(d.add(off) as *mut __m256i, _mm256_shuffle_epi8(v0, mask));
+            _mm256_storeu_si256(
+                d.add(off + 32) as *mut __m256i,
+                _mm256_shuffle_epi8(v1, mask),
+            );
+            i += 16;
+        }
+        while i + 8 <= pixels {
+            let off = i * 4;
+            let v = _mm256_loadu_si256(s.add(off) as *const __m256i);
+            _mm256_storeu_si256(d.add(off) as *mut __m256i, _mm256_shuffle_epi8(v, mask));
+            i += 8;
+        }
+        if i + 4 <= pixels {
+            let off = i * 4;
+            let m128 = _mm_setr_epi8(2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
+            let v = _mm_loadu_si128(s.add(off) as *const __m128i);
+            _mm_storeu_si128(d.add(off) as *mut __m128i, _mm_shuffle_epi8(v, m128));
+            i += 4;
+        }
+        while i < pixels {
+            let off = i * 4;
+            let p = core::ptr::read_unaligned(s.add(off) as *const u32);
+            core::ptr::write_unaligned(d.add(off) as *mut u32, swizzle_pixel(p));
+            i += 1;
+        }
+    }
+}
+
+/// 256-bit AVX2 in-place swizzle.
+#[target_feature(enable = "avx2")]
+unsafe fn swizzle_row_avx2_in_place(buf: &mut [u8]) {
+    let pixels = buf.len() / 4;
+    let p = buf.as_mut_ptr();
+    let mut i = 0usize;
+    // SAFETY: buf holds at least `pixels * 4` bytes; loads and stores access
+    // the same in-bounds pixels (in-place), AVX2 detected by the caller.
+    unsafe {
+        let mask = _mm256_setr_epi8(
+            2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15,
+            2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15,
+        );
+        while i + 16 <= pixels {
+            let off = i * 4;
+            let v0 = _mm256_loadu_si256(p.add(off) as *const __m256i);
+            let v1 = _mm256_loadu_si256(p.add(off + 32) as *const __m256i);
+            _mm256_storeu_si256(p.add(off) as *mut __m256i, _mm256_shuffle_epi8(v0, mask));
+            _mm256_storeu_si256(
+                p.add(off + 32) as *mut __m256i,
+                _mm256_shuffle_epi8(v1, mask),
+            );
+            i += 16;
+        }
+        while i + 8 <= pixels {
+            let off = i * 4;
+            let v = _mm256_loadu_si256(p.add(off) as *const __m256i);
+            _mm256_storeu_si256(p.add(off) as *mut __m256i, _mm256_shuffle_epi8(v, mask));
+            i += 8;
+        }
+        if i + 4 <= pixels {
+            let off = i * 4;
+            let m128 = _mm_setr_epi8(2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
+            let v = _mm_loadu_si128(p.add(off) as *const __m128i);
+            _mm_storeu_si128(p.add(off) as *mut __m128i, _mm_shuffle_epi8(v, m128));
+            i += 4;
+        }
+        while i < pixels {
+            let off = i * 4;
+            let v = core::ptr::read_unaligned(p.add(off) as *const u32);
+            core::ptr::write_unaligned(p.add(off) as *mut u32, swizzle_pixel(v));
+            i += 1;
+        }
+    }
+}
+
+/// AVX2 swizzle with non-temporal stores. The destination start is peeled to
+/// 32-byte alignment with scalar swizzled pixels, then 64-byte iterations use
+/// `_mm256_stream_si256`; the sub-8-pixel tail uses ordinary stores. The
+/// caller emits one `_mm_sfence()` after the whole row block.
+#[target_feature(enable = "avx2")]
+unsafe fn swizzle_row_avx2_nt(dst: &mut [u8], src: &[u8]) {
+    let pixels = dst.len().min(src.len()) / 4;
+    let d = dst.as_mut_ptr();
+    let s = src.as_ptr();
+    if ((d as usize) & 3) != 0 {
+        // SAFETY: dst/src hold `pixels` pixels; dst is not pixel-aligned so
+        // it cannot be peeled to a 32-byte boundary - use the unaligned
+        // AVX2 store kernel, AVX2 detected by the caller.
+        unsafe { swizzle_row_avx2(dst, src) };
+        return;
+    }
+    let mut i = 0usize;
+    // SAFETY: dst/src slices hold at least `pixels * 4` bytes; the head peel
+    // aligns `d` to 32 bytes before every streaming store and all accesses
+    // stay in bounds; AVX2 detected by the caller.
+    unsafe {
+        let mask = _mm256_setr_epi8(
+            2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15,
+            2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15,
+        );
+        let head_bytes = (32 - ((d as usize) & 31)) & 31;
+        let head_pixels = (head_bytes / 4).min(pixels);
+        while i < head_pixels {
+            let off = i * 4;
+            let p = core::ptr::read_unaligned(s.add(off) as *const u32);
+            core::ptr::write_unaligned(d.add(off) as *mut u32, swizzle_pixel(p));
+            i += 1;
+        }
+        while i + 16 <= pixels {
+            let off = i * 4;
+            let v0 = _mm256_loadu_si256(s.add(off) as *const __m256i);
+            let v1 = _mm256_loadu_si256(s.add(off + 32) as *const __m256i);
+            _mm256_stream_si256(d.add(off) as *mut __m256i, _mm256_shuffle_epi8(v0, mask));
+            _mm256_stream_si256(
+                d.add(off + 32) as *mut __m256i,
+                _mm256_shuffle_epi8(v1, mask),
+            );
+            i += 16;
+        }
+        while i + 8 <= pixels {
+            let off = i * 4;
+            let v = _mm256_loadu_si256(s.add(off) as *const __m256i);
+            _mm256_stream_si256(d.add(off) as *mut __m256i, _mm256_shuffle_epi8(v, mask));
+            i += 8;
+        }
+        while i < pixels {
+            let off = i * 4;
+            let p = core::ptr::read_unaligned(s.add(off) as *const u32);
+            core::ptr::write_unaligned(d.add(off) as *mut u32, swizzle_pixel(p));
+            i += 1;
+        }
+    }
+}
+
+/// Fused one-pass copy+swizzle from write-combined memory using AVX2
+/// `_mm256_stream_load_si256` + `_mm256_shuffle_epi8`. The source is peeled to
+/// 32-byte alignment at a pixel boundary (requires the source start to be
+/// 4-byte aligned; otherwise falls back to unaligned AVX2 load/shuffle).
+#[target_feature(enable = "avx2")]
+unsafe fn copy_swizzle_row_avx2_wc(dst: &mut [u8], src: &[u8]) {
+    let pixels = dst.len().min(src.len()) / 4;
+    let d = dst.as_mut_ptr();
+    let s = src.as_ptr();
+    if ((s as usize) & 3) != 0 {
+        // SAFETY: dst/src hold `pixels` pixels; falls back to the unaligned
+        // AVX2 swizzle kernel, AVX2 detected by the caller.
+        unsafe { swizzle_row_avx2(dst, src) };
+        return;
+    }
+    let mut i = 0usize;
+    // SAFETY: dst/src slices hold at least `pixels * 4` bytes; the head peel
+    // aligns `s` to 32 bytes before every streaming load, subsequent 8/4-pixel
+    // steps preserve 32/16-byte alignment, and all accesses stay in bounds;
+    // AVX2 detected by the caller.
+    unsafe {
+        let mask = _mm256_setr_epi8(
+            2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15,
+            2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15,
+        );
+        let head_bytes = (32 - ((s as usize) & 31)) & 31;
+        let head_pixels = (head_bytes / 4).min(pixels);
+        while i < head_pixels {
+            let off = i * 4;
+            let p = core::ptr::read_unaligned(s.add(off) as *const u32);
+            core::ptr::write_unaligned(d.add(off) as *mut u32, swizzle_pixel(p));
+            i += 1;
+        }
+        while i + 16 <= pixels {
+            let off = i * 4;
+            let v0 = _mm256_stream_load_si256(s.add(off) as *const __m256i);
+            let v1 = _mm256_stream_load_si256(s.add(off + 32) as *const __m256i);
+            _mm256_storeu_si256(d.add(off) as *mut __m256i, _mm256_shuffle_epi8(v0, mask));
+            _mm256_storeu_si256(
+                d.add(off + 32) as *mut __m256i,
+                _mm256_shuffle_epi8(v1, mask),
+            );
+            i += 16;
+        }
+        while i + 8 <= pixels {
+            let off = i * 4;
+            let v = _mm256_stream_load_si256(s.add(off) as *const __m256i);
+            _mm256_storeu_si256(d.add(off) as *mut __m256i, _mm256_shuffle_epi8(v, mask));
+            i += 8;
+        }
+        if i + 4 <= pixels {
+            let off = i * 4;
+            let m128 = _mm_setr_epi8(2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
+            let v = _mm_stream_load_si128(s.add(off) as *const __m128i);
+            _mm_storeu_si128(d.add(off) as *mut __m128i, _mm_shuffle_epi8(v, m128));
+            i += 4;
+        }
+        while i < pixels {
+            let off = i * 4;
+            let p = core::ptr::read_unaligned(s.add(off) as *const u32);
+            core::ptr::write_unaligned(d.add(off) as *mut u32, swizzle_pixel(p));
+            i += 1;
+        }
+    }
+}
+
+/// Fused one-pass copy+swizzle from write-combined memory using SSE4.1
+/// `_mm_stream_load_si128` + `_mm_shuffle_epi8` (2x unrolled = 32 bytes per
+/// iteration).
+#[target_feature(enable = "sse4.1")]
+unsafe fn copy_swizzle_row_sse41_wc(dst: &mut [u8], src: &[u8]) {
+    let pixels = dst.len().min(src.len()) / 4;
+    let d = dst.as_mut_ptr();
+    let s = src.as_ptr();
+    if ((s as usize) & 3) != 0 {
+        swizzle_row_scalar(dst, src);
+        return;
+    }
+    let mut i = 0usize;
+    // SAFETY: dst/src slices hold at least `pixels * 4` bytes; the head peel
+    // aligns `s` to 16 bytes before every streaming load and all accesses stay
+    // in bounds; SSE4.1 detected by the caller.
+    unsafe {
+        let mask = _mm_setr_epi8(2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
+        let head_bytes = (16 - ((s as usize) & 15)) & 15;
+        let head_pixels = (head_bytes / 4).min(pixels);
+        while i < head_pixels {
+            let off = i * 4;
+            let p = core::ptr::read_unaligned(s.add(off) as *const u32);
+            core::ptr::write_unaligned(d.add(off) as *mut u32, swizzle_pixel(p));
+            i += 1;
+        }
+        while i + 8 <= pixels {
+            let off = i * 4;
+            let v0 = _mm_stream_load_si128(s.add(off) as *const __m128i);
+            let v1 = _mm_stream_load_si128(s.add(off + 16) as *const __m128i);
+            _mm_storeu_si128(d.add(off) as *mut __m128i, _mm_shuffle_epi8(v0, mask));
+            _mm_storeu_si128(d.add(off + 16) as *mut __m128i, _mm_shuffle_epi8(v1, mask));
+            i += 8;
+        }
+        if i + 4 <= pixels {
+            let off = i * 4;
+            let v = _mm_stream_load_si128(s.add(off) as *const __m128i);
+            _mm_storeu_si128(d.add(off) as *mut __m128i, _mm_shuffle_epi8(v, mask));
+            i += 4;
+        }
+        while i < pixels {
+            let off = i * 4;
+            let p = core::ptr::read_unaligned(s.add(off) as *const u32);
+            core::ptr::write_unaligned(d.add(off) as *mut u32, swizzle_pixel(p));
+            i += 1;
+        }
+    }
+}
+
 fn swizzle_row(dst: &mut [u8], src: &[u8]) {
-    if have_ssse3() {
+    if have_avx2() {
+        // SAFETY: slices have equal pixel counts and AVX2 was detected.
+        unsafe { swizzle_row_avx2(dst, src) };
+    } else if have_ssse3() {
         // SAFETY: slices have equal pixel counts and SSSE3 was detected.
         unsafe { swizzle_row_ssse3(dst, src) };
     } else {
@@ -373,11 +847,40 @@ fn swizzle_row(dst: &mut [u8], src: &[u8]) {
 }
 
 fn swizzle_row_in_place(buf: &mut [u8]) {
-    if have_ssse3() {
+    if have_avx2() {
+        // SAFETY: buf length is 4-aligned pixels; AVX2 was detected.
+        unsafe { swizzle_row_avx2_in_place(buf) };
+    } else if have_ssse3() {
         // SAFETY: buf length is 4-aligned pixels; SSSE3 was detected.
         unsafe { swizzle_row_ssse3_in_place(buf) };
     } else {
         swizzle_row_scalar_in_place(buf);
+    }
+}
+
+/// Runs the swizzle kernel already resolved for the current transfer.
+unsafe fn run_swizzle_kernel(kernel: SwizzleKernel, dst: &mut [u8], src: &[u8]) {
+    // SAFETY: the resolver only returns Avx2/Avx2Nt/Ssse3 when the matching
+    // runtime feature check succeeded for this CPU; slices hold valid pixels.
+    unsafe {
+        match kernel {
+            SwizzleKernel::Avx2 => swizzle_row_avx2(dst, src),
+            SwizzleKernel::Avx2Nt => swizzle_row_avx2_nt(dst, src),
+            SwizzleKernel::Ssse3 => swizzle_row_ssse3(dst, src),
+            SwizzleKernel::Scalar => swizzle_row_scalar(dst, src),
+        }
+    }
+}
+
+unsafe fn run_swizzle_in_place_kernel(kernel: SwizzleKernel, buf: &mut [u8]) {
+    // SAFETY: the resolver only returns Avx2/Ssse3 when the matching runtime
+    // feature check succeeded for this CPU; buf holds valid pixels.
+    unsafe {
+        match kernel {
+            SwizzleKernel::Avx2 | SwizzleKernel::Avx2Nt => swizzle_row_avx2_in_place(buf),
+            SwizzleKernel::Ssse3 => swizzle_row_ssse3_in_place(buf),
+            SwizzleKernel::Scalar => swizzle_row_scalar_in_place(buf),
+        }
     }
 }
 
@@ -403,6 +906,9 @@ pub fn swizzle_rgba_bgra_in_place(buf: &mut [u8]) -> bool {
 
 /// Swizzles `rows` rows of `row_bytes` (must be a multiple of 4) from `src`
 /// at `src_stride` into `dst` at `dst_stride`. Returns false on bad geometry.
+/// Contiguous rows (`dst_stride == src_stride == row_bytes`) take a single
+/// kernel call over the whole block; the kernel is resolved once before the
+/// row loop.
 pub fn swizzle_rows(
     dst: &mut [u8],
     dst_stride: usize,
@@ -422,32 +928,54 @@ pub fn swizzle_rows(
     {
         return false;
     }
-    for y in 0..rows {
-        let Some(d_off) = y.checked_mul(dst_stride) else {
+    let Some(total) = rows.checked_mul(row_bytes) else {
+        return false;
+    };
+    let kernel = resolve_swizzle_kernel(total, have_avx2(), have_ssse3(), nt_store_enabled());
+    if dst_stride == row_bytes && src_stride == row_bytes {
+        let Some(d) = dst.get_mut(..total) else {
             return false;
         };
-        let Some(s_off) = y.checked_mul(src_stride) else {
+        let Some(s) = src.get(..total) else {
             return false;
         };
-        let Some(d_end) = d_off.checked_add(row_bytes) else {
-            return false;
-        };
-        let Some(s_end) = s_off.checked_add(row_bytes) else {
-            return false;
-        };
-        let Some(d) = dst.get_mut(d_off..d_end) else {
-            return false;
-        };
-        let Some(s) = src.get(s_off..s_end) else {
-            return false;
-        };
-        swizzle_row(d, s);
+        // SAFETY: resolver checked the matching CPU feature for `kernel`;
+        // both slices hold `total` bytes (whole pixels).
+        unsafe { run_swizzle_kernel(kernel, d, s) };
+    } else {
+        for y in 0..rows {
+            let Some(d_off) = y.checked_mul(dst_stride) else {
+                return false;
+            };
+            let Some(s_off) = y.checked_mul(src_stride) else {
+                return false;
+            };
+            let Some(d_end) = d_off.checked_add(row_bytes) else {
+                return false;
+            };
+            let Some(s_end) = s_off.checked_add(row_bytes) else {
+                return false;
+            };
+            let Some(d) = dst.get_mut(d_off..d_end) else {
+                return false;
+            };
+            let Some(s) = src.get(s_off..s_end) else {
+                return false;
+            };
+            // SAFETY: resolver checked the matching CPU feature for `kernel`;
+            // row slices hold `row_bytes` bytes.
+            unsafe { run_swizzle_kernel(kernel, d, s) };
+        }
+    }
+    if kernel == SwizzleKernel::Avx2Nt {
+        nt_fence();
     }
     true
 }
 
 /// In-place row swizzle of `buf` with `stride`; `row_bytes` must be a
-/// multiple of 4 and at most `stride`.
+/// multiple of 4 and at most `stride`. Contiguous rows take a single kernel
+/// call over the whole block.
 pub fn swizzle_rows_in_place(
     buf: &mut [u8],
     stride: usize,
@@ -463,17 +991,114 @@ pub fn swizzle_rows_in_place(
     if !rows_fit(buf.len(), row_bytes, stride, rows) {
         return false;
     }
-    for y in 0..rows {
-        let Some(off) = y.checked_mul(stride) else {
+    let Some(total) = rows.checked_mul(row_bytes) else {
+        return false;
+    };
+    let kernel = resolve_swizzle_kernel(total, have_avx2(), have_ssse3(), false);
+    if stride == row_bytes {
+        let Some(d) = buf.get_mut(..total) else {
             return false;
         };
-        let Some(end) = off.checked_add(row_bytes) else {
+        // SAFETY: resolver checked the matching CPU feature for `kernel`;
+        // buf holds `total` bytes (whole pixels).
+        unsafe { run_swizzle_in_place_kernel(kernel, d) };
+    } else {
+        for y in 0..rows {
+            let Some(off) = y.checked_mul(stride) else {
+                return false;
+            };
+            let Some(end) = off.checked_add(row_bytes) else {
+                return false;
+            };
+            let Some(d) = buf.get_mut(off..end) else {
+                return false;
+            };
+            // SAFETY: resolver checked the matching CPU feature for `kernel`;
+            // row slice holds `row_bytes` bytes.
+            unsafe { run_swizzle_in_place_kernel(kernel, d) };
+        }
+    }
+    true
+}
+
+/// Swizzles `rows` rows RGBA→BGRA while streaming the source, fusing the copy
+/// and swizzle in one pass when the source is write-combined and SSE4.1/AVX2
+/// is available (otherwise falls back to copy_rows + swizzle_rows_in_place).
+/// Used by the blt source path to avoid reading the destination buffer a
+/// second time on write-combined hosts.
+pub fn copy_swizzle_rows(
+    dst: &mut [u8],
+    dst_stride: usize,
+    src: &[u8],
+    src_stride: usize,
+    row_bytes: usize,
+    rows: usize,
+) -> bool {
+    if rows == 0 || row_bytes == 0 {
+        return true;
+    }
+    if !row_bytes.is_multiple_of(4) || row_bytes > dst_stride || row_bytes > src_stride {
+        return false;
+    }
+    if !rows_fit(dst.len(), row_bytes, dst_stride, rows)
+        || !rows_fit(src.len(), row_bytes, src_stride, rows)
+    {
+        return false;
+    }
+    let Some(total) = rows.checked_mul(row_bytes) else {
+        return false;
+    };
+    let kernel = resolve_fused_kernel(total, have_avx2(), have_sse41(), gpu_memory_uncached());
+    if kernel == FusedKernel::TwoPass {
+        return copy_rows(dst, dst_stride, src, src_stride, row_bytes, rows)
+            && swizzle_rows_in_place(dst, dst_stride, row_bytes, rows);
+    }
+    if dst_stride == row_bytes && src_stride == row_bytes {
+        let Some(d) = dst.get_mut(..total) else {
             return false;
         };
-        let Some(d) = buf.get_mut(off..end) else {
+        let Some(s) = src.get(..total) else {
             return false;
         };
-        swizzle_row_in_place(d);
+        // SAFETY: resolver checked the fused kernel's CPU feature; both slices
+        // hold `total` bytes (whole pixels).
+        unsafe {
+            match kernel {
+                FusedKernel::Avx2Wc => copy_swizzle_row_avx2_wc(d, s),
+                FusedKernel::Sse41Wc => copy_swizzle_row_sse41_wc(d, s),
+                FusedKernel::TwoPass => unreachable!(),
+            }
+        }
+    } else {
+        for y in 0..rows {
+            let Some(d_off) = y.checked_mul(dst_stride) else {
+                return false;
+            };
+            let Some(s_off) = y.checked_mul(src_stride) else {
+                return false;
+            };
+            let Some(d_end) = d_off.checked_add(row_bytes) else {
+                return false;
+            };
+            let Some(s_end) = s_off.checked_add(row_bytes) else {
+                return false;
+            };
+            let Some(d) = dst.get_mut(d_off..d_end) else {
+                return false;
+            };
+            let Some(s) = src.get(s_off..s_end) else {
+                return false;
+            };
+            // SAFETY: resolver checked the fused kernel's CPU feature; row
+            // slices hold `row_bytes` bytes (whole pixels).
+            unsafe {
+                match kernel {
+                    FusedKernel::Avx2Wc => copy_swizzle_row_avx2_wc(d, s),
+                    FusedKernel::Sse41Wc => copy_swizzle_row_sse41_wc(d, s),
+                    FusedKernel::TwoPass => unreachable!(),
+                }
+            }
+        }
     }
     true
 }
@@ -495,6 +1120,89 @@ mod tests {
             .chunks(4)
             .map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
             .collect()
+    }
+
+    #[test]
+    fn copy_kernel_resolution_uses_total_bytes_and_features() {
+        // 800x600 (3,200 B/row < 4096) with padded 3,328 B pitch: total
+        // 1,920,000 bytes takes AVX2 when cached and enabled.
+        let total = 800usize * 600 * 4;
+        assert_eq!(
+            resolve_copy_kernel(total, true, false, true, true, false),
+            CopyKernel::Avx2
+        );
+        assert_eq!(
+            resolve_copy_kernel(total, true, false, true, true, true),
+            CopyKernel::Avx2Nt
+        );
+        assert_eq!(
+            resolve_copy_kernel(total, true, false, false, true, false),
+            CopyKernel::Slice
+        );
+        assert_eq!(
+            resolve_copy_kernel(total, true, true, true, true, true),
+            CopyKernel::Sse41Wc
+        );
+        // Small and huge totals stay on the plain slice copy.
+        assert_eq!(
+            resolve_copy_kernel(4095, true, false, true, true, false),
+            CopyKernel::Slice
+        );
+        assert_eq!(
+            resolve_copy_kernel(4096, true, false, true, true, false),
+            CopyKernel::Avx2
+        );
+        assert_eq!(
+            resolve_copy_kernel((16 << 20) + 1, true, false, true, true, false),
+            CopyKernel::Slice
+        );
+        // NT threshold is 1 MiB on the total transfer.
+        assert_eq!(
+            resolve_copy_kernel(NT_MIN_BYTES - 1, true, false, true, true, true),
+            CopyKernel::Avx2
+        );
+        assert_eq!(
+            resolve_copy_kernel(NT_MIN_BYTES, true, false, true, true, true),
+            CopyKernel::Avx2Nt
+        );
+        // Missing AVX2 feature forces the fallback even for a big block.
+        assert_eq!(
+            resolve_copy_kernel(NT_MIN_BYTES, true, false, true, false, true),
+            CopyKernel::Slice
+        );
+    }
+
+    #[test]
+    fn swizzle_and_fused_kernel_resolution() {
+        assert_eq!(
+            resolve_swizzle_kernel(1024, true, true, false),
+            SwizzleKernel::Avx2
+        );
+        assert_eq!(
+            resolve_swizzle_kernel(NT_MIN_BYTES, true, true, true),
+            SwizzleKernel::Avx2Nt
+        );
+        assert_eq!(
+            resolve_swizzle_kernel(1024, false, true, true),
+            SwizzleKernel::Ssse3
+        );
+        assert_eq!(
+            resolve_swizzle_kernel(1024, false, false, true),
+            SwizzleKernel::Scalar
+        );
+        assert_eq!(resolve_fused_kernel(0, true, true, true), FusedKernel::TwoPass);
+        assert_eq!(
+            resolve_fused_kernel(4096, true, true, true),
+            FusedKernel::Avx2Wc
+        );
+        assert_eq!(
+            resolve_fused_kernel(4096, false, true, true),
+            FusedKernel::Sse41Wc
+        );
+        assert_eq!(
+            resolve_fused_kernel(4096, true, true, false),
+            FusedKernel::TwoPass
+        );
     }
 
     #[test]
@@ -549,6 +1257,52 @@ mod tests {
     }
 
     #[test]
+    fn avx2_swizzle_matches_scalar_all_widths_and_alignments() {
+        if !have_avx2() {
+            return;
+        }
+        for pixels in [0usize, 1, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 63, 64, 65, 129] {
+            let src: Vec<u32> = (0..pixels as u32)
+                .map(|i| i.wrapping_mul(2654435761) ^ 0x5a5a_1e1e)
+                .collect();
+            let src_bytes = pixel_bytes(&src);
+            for offset in [0usize, 1, 2, 3, 4] {
+                let mut src_buf = vec![0xA5u8; pixels * 4 + offset];
+                src_buf[offset..].copy_from_slice(&src_bytes);
+                let mut dst_buf = vec![0xEEu8; pixels * 4 + offset];
+                let (dst_slice, src_slice) = (&mut dst_buf[offset..], &src_buf[offset..]);
+                // SAFETY: slices hold `pixels` pixels and AVX2 is detected.
+                unsafe {
+                    swizzle_row_avx2(dst_slice, src_slice);
+                    swizzle_row_avx2_nt(dst_slice, src_slice);
+                }
+                nt_fence();
+                let got = bytes_pixels(dst_slice);
+                for i in 0..pixels {
+                    assert_eq!(
+                        got[i],
+                        ref_swizzle(src[i]),
+                        "pixels={pixels} offset={offset} i={i}"
+                    );
+                }
+                // in-place matches too
+                let mut ip_buf = vec![0x77u8; pixels * 4 + offset];
+                ip_buf[offset..].copy_from_slice(&src_bytes);
+                // SAFETY: slice holds `pixels` pixels and AVX2 is detected.
+                unsafe { swizzle_row_avx2_in_place(&mut ip_buf[offset..]) };
+                let got_ip = bytes_pixels(&ip_buf[offset..]);
+                for i in 0..pixels {
+                    assert_eq!(
+                        got_ip[i],
+                        ref_swizzle(src[i]),
+                        "in-place pixels={pixels} offset={offset} i={i}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn copy_from_gpu_matches_memcpy_all_alignments() {
         let mut buf = vec![0u8; 512];
         for (i, b) in buf.iter_mut().enumerate() {
@@ -580,20 +1334,211 @@ mod tests {
             *b = (i * 53 + 7) as u8;
         }
         for src_off in 0..32usize {
-            for len in [0usize, 1, 15, 16, 31, 32, 33, 63, 64, 65, 127, 128, 199, 511] {
-                if src_off + len > buf.len() {
-                    continue;
+            for dst_off in [0usize, 1, 7, 16, 31, 32] {
+                for len in [0usize, 1, 15, 16, 31, 32, 33, 63, 64, 65, 127, 128, 199, 511] {
+                    if src_off + len > buf.len() {
+                        continue;
+                    }
+                    let mut dst_buf = vec![0xAAu8; len + dst_off + 1];
+                    let dst = &mut dst_buf[dst_off..dst_off + len];
+                    // SAFETY: dst and src slice have len bytes; AVX2 detected.
+                    unsafe { copy_avx2(dst, &buf[src_off..src_off + len]) };
+                    assert!(
+                        dst.iter().eq(buf[src_off..src_off + len].iter()),
+                        "off={src_off} len={len}"
+                    );
+                    dst_buf[..dst_off].iter().for_each(|&b| assert_eq!(b, 0xAA));
+                    assert_eq!(dst_buf[dst_off + len], 0xAA);
+
+                    let mut nt_buf = vec![0xBBu8; len + dst_off + 1];
+                    let nt_dst = &mut nt_buf[dst_off..dst_off + len];
+                    // SAFETY: nt_dst and src slice have len bytes; AVX2 detected.
+                    unsafe { copy_avx2_nt(nt_dst, &buf[src_off..src_off + len]) };
+                    nt_fence();
+                    assert!(
+                        nt_dst.iter().eq(buf[src_off..src_off + len].iter()),
+                        "nt off={src_off} len={len}"
+                    );
+                    nt_buf[..dst_off].iter().for_each(|&b| assert_eq!(b, 0xBB));
+                    assert_eq!(nt_buf[dst_off + len], 0xBB);
                 }
-                let mut dst = vec![0xAAu8; len + 1];
-                // SAFETY: dst[..len] and src slice have len bytes; AVX2 detected.
-                unsafe { copy_avx2(&mut dst[..len], &buf[src_off..src_off + len]) };
-                assert!(
-                    dst[..len].iter().eq(buf[src_off..src_off + len].iter()),
-                    "off={src_off} len={len}"
-                );
-                assert_eq!(dst[len], 0xAA);
             }
         }
+    }
+
+    #[test]
+    fn copy_rows_narrow_padded_matches_naive() {
+        // Narrow windows (<1024 px) with 256-byte-padded pitch, odd strides,
+        // unaligned buffer offsets, zero width and bad geometry.
+        for (width, height, pitch_align) in [
+            (800usize, 600usize, 256usize), // 3200 B/row < 4096
+            (960, 1080, 256),               // 3840 B/row < 4096
+            (1024, 16, 256),
+            (13, 7, 7), // odd arithmetic
+        ] {
+            let row_bytes = width * 4;
+            let src_stride = row_bytes.div_ceil(pitch_align) * pitch_align;
+            let dst_stride = row_bytes;
+            let src_len = (height - 1) * src_stride + row_bytes;
+            let src: Vec<u8> = (0..src_len).map(|i| (i * 29 + 3) as u8).collect();
+            let mut dst = vec![0u8; height * dst_stride];
+            assert!(copy_rows(&mut dst, dst_stride, &src, src_stride, row_bytes, height));
+            for y in 0..height {
+                let a = &dst[y * dst_stride..y * dst_stride + row_bytes];
+                let b = &src[y * src_stride..y * src_stride + row_bytes];
+                assert_eq!(a, b, "width={width} y={y}");
+            }
+            // Unaligned slices (offset by 3 bytes) still copy correctly.
+            let mut src_off = vec![0u8; src_len + 3];
+            src_off[3..].copy_from_slice(&src);
+            let mut dst_off = vec![0xCCu8; height * dst_stride + 3];
+            assert!(copy_rows(
+                &mut dst_off[3..],
+                dst_stride,
+                &src_off[3..],
+                src_stride,
+                row_bytes,
+                height
+            ));
+            for y in 0..height {
+                let a = &dst_off[3 + y * dst_stride..3 + y * dst_stride + row_bytes];
+                let b = &src_off[3 + y * src_stride..3 + y * src_stride + row_bytes];
+                assert_eq!(a, b, "unaligned width={width} y={y}");
+            }
+            dst_off.iter().take(3).for_each(|&b| assert_eq!(b, 0xCC));
+        }
+        // zero width / zero rows / overflow / bad strides
+        assert!(copy_rows(&mut [], 0, &[], 0, 0, 0));
+        assert!(copy_rows(&mut [0u8; 8], 8, &[0u8; 24], 8, 0, 3));
+        assert!(!copy_rows(&mut [0u8; 4], 4, &[0u8; 4], 4, 4, usize::MAX));
+        assert!(!copy_rows(&mut [0u8; 4], 3, &[0u8; 4], 4, 4, 1));
+    }
+
+    #[test]
+    fn swizzle_rows_narrow_and_contiguous_fast_paths() {
+        // 800x600 RGBA with padded pitch and contiguous dst.
+        let width = 800usize;
+        let height = 4usize;
+        let row_bytes = width * 4;
+        let src_stride = row_bytes.div_ceil(256) * 256;
+        let src_pixels: Vec<u32> = (0..width * height)
+            .map(|i| (i as u32).wrapping_mul(2654435761) ^ 0x0a0b_0c0d)
+            .collect();
+        let src_px_bytes = pixel_bytes(&src_pixels);
+        let mut src = vec![0xA5u8; (height - 1) * src_stride + row_bytes];
+        for y in 0..height {
+            src[y * src_stride..y * src_stride + row_bytes]
+                .copy_from_slice(&src_px_bytes[y * row_bytes..(y + 1) * row_bytes]);
+        }
+        let mut dst = vec![0u8; height * row_bytes];
+        assert!(swizzle_rows(&mut dst, row_bytes, &src, src_stride, row_bytes, height));
+        let got = bytes_pixels(&dst);
+        for i in 0..src_pixels.len() {
+            assert_eq!(got[i], ref_swizzle(src_pixels[i]), "i={i}");
+        }
+        // in-place padded rows
+        let mut padded = vec![0x55u8; height * src_stride];
+        for y in 0..height {
+            padded[y * src_stride..y * src_stride + row_bytes]
+                .copy_from_slice(&src_px_bytes[y * row_bytes..(y + 1) * row_bytes]);
+        }
+        assert!(swizzle_rows_in_place(&mut padded, src_stride, row_bytes, height));
+        for y in 0..height {
+            let a = bytes_pixels(&padded[y * src_stride..y * src_stride + row_bytes]);
+            let b = bytes_pixels(&src_px_bytes[y * row_bytes..(y + 1) * row_bytes]);
+            for i in 0..width {
+                assert_eq!(a[i], ref_swizzle(b[i]), "row={y} i={i}");
+            }
+            assert_eq!(padded[y * src_stride + row_bytes], 0x55);
+        }
+        // contiguous strided API (stride == row_bytes) uses the single-call fast path
+        let mut dst2 = vec![0u8; height * row_bytes];
+        assert!(swizzle_rows(&mut dst2, row_bytes, &src_px_bytes, row_bytes, row_bytes, height));
+        assert_eq!(dst2, dst);
+        let mut ip2 = src_px_bytes.clone();
+        assert!(swizzle_rows_in_place(&mut ip2, row_bytes, row_bytes, height));
+        assert_eq!(ip2, dst);
+    }
+
+    #[test]
+    fn fused_copy_swizzle_matches_copy_then_swizzle() {
+        // Compare fused SSE4.1/AVX2 kernels byte-for-byte with copy + scalar
+        // swizzle across sizes incl. tails, both source pixel layouts (RGBA and
+        // BGRA-like patterns), and unaligned row starts.
+        for pixels in [0usize, 1, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64, 130] {
+            for pat in [0x1122_3344u32, 0x0103_0507u32] {
+                let src_px: Vec<u32> = (0..pixels as u32)
+                    .map(|i| pat.wrapping_add(i.wrapping_mul(0x0001_0101)))
+                    .collect();
+                let src_bytes = pixel_bytes(&src_px);
+                for offset in [0usize, 1, 2, 3, 4, 8, 12, 31] {
+                    let mut src_buf = vec![0x99u8; pixels * 4 + offset + 8];
+                    src_buf[offset..offset + pixels * 4].copy_from_slice(&src_bytes);
+                    let mut naive = vec![0xEEu8; pixels * 4];
+                    swizzle_row_scalar(&mut naive, &src_bytes);
+
+                    let mut sse_buf = vec![0xEEu8; pixels * 4];
+                    if have_sse41() {
+                        // SAFETY: buf/slice hold `pixels` pixels; SSE4.1 detected.
+                        unsafe {
+                            copy_swizzle_row_sse41_wc(
+                                &mut sse_buf,
+                                &src_buf[offset..offset + pixels * 4],
+                            );
+                        }
+                        assert_eq!(sse_buf, naive, "sse pixels={pixels} off={offset}");
+                    }
+                    let mut avx_buf = vec![0xEEu8; pixels * 4];
+                    if have_avx2() {
+                        // SAFETY: buf/slice hold `pixels` pixels; AVX2 detected.
+                        unsafe {
+                            copy_swizzle_row_avx2_wc(
+                                &mut avx_buf,
+                                &src_buf[offset..offset + pixels * 4],
+                            );
+                        }
+                        assert_eq!(avx_buf, naive, "avx pixels={pixels} off={offset}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn copy_swizzle_rows_padded_matches_two_pass() {
+        // Public fused entry point, including padded source pitch/odd stride.
+        // On this host gpu_memory_uncached() is false, so the public call takes
+        // the TwoPass fallback; force-test the kernels via the row test above.
+        let rows = 3usize;
+        let row_bytes = 8usize;
+        let src_stride = 13usize;
+        let src_pixels: Vec<u32> = (0..6u32)
+            .map(|i| i.wrapping_mul(0x0101_0101) ^ 0x0f0e_0d0c)
+            .collect();
+        let src_px_bytes = pixel_bytes(&src_pixels);
+        let mut src = vec![0xA5u8; (rows - 1) * src_stride + row_bytes];
+        for y in 0..rows {
+            src[y * src_stride..y * src_stride + row_bytes]
+                .copy_from_slice(&src_px_bytes[y * row_bytes..(y + 1) * row_bytes]);
+        }
+        let mut dst = vec![0u8; rows * row_bytes];
+        assert!(copy_swizzle_rows(&mut dst, row_bytes, &src, src_stride, row_bytes, rows));
+        let got = bytes_pixels(&dst);
+        for i in 0..src_pixels.len() {
+            assert_eq!(got[i], ref_swizzle(src_pixels[i]), "i={i}");
+        }
+        // in-place padded rows path through the fallback
+        let mut dst2 = vec![0xDDu8; rows * 11];
+        assert!(copy_swizzle_rows(&mut dst2, 11, &src, src_stride, row_bytes, rows));
+        for y in 0..rows {
+            let a = bytes_pixels(&dst2[y * 11..y * 11 + row_bytes]);
+            for i in 0..2 {
+                assert_eq!(a[i], ref_swizzle(src_pixels[y * 2 + i]), "row={y} i={i}");
+            }
+            assert_eq!(dst2[y * 11 + 11 - 1], 0xDD, "padding untouched row={y}");
+        }
+        assert!(!copy_swizzle_rows(&mut dst, 4, &src, src_stride, row_bytes, rows));
+        assert!(!copy_swizzle_rows(&mut dst, row_bytes, &src, 7, row_bytes, rows));
     }
 
     #[test]
@@ -621,17 +1566,21 @@ mod tests {
         for offset in [1usize, 2, 3] {
             let mut src_buf = vec![0u8; pixels * 4 + offset];
             src_buf[offset..].copy_from_slice(&src_bytes);
-            for kernel in 0..2 {
+            for kernel in 0..3 {
                 let mut dst_buf = vec![0xEEu8; pixels * 4 + offset];
-                let (dst_slice, src_slice) = (
-                    &mut dst_buf[offset..],
-                    &src_buf[offset..],
-                );
+                let (dst_slice, src_slice) = (&mut dst_buf[offset..], &src_buf[offset..]);
                 if kernel == 0 {
                     swizzle_row_scalar(dst_slice, src_slice);
-                } else if have_ssse3() {
-                    // SAFETY: slices hold `pixels` pixels; SSSE3 detected.
-                    unsafe { swizzle_row_ssse3(dst_slice, src_slice) };
+                } else if kernel == 1 {
+                    if !have_ssse3() {
+                        swizzle_row_scalar(dst_slice, src_slice);
+                    } else {
+                        // SAFETY: slices hold `pixels` pixels; SSSE3 detected.
+                        unsafe { swizzle_row_ssse3(dst_slice, src_slice) };
+                    }
+                } else if have_avx2() {
+                    // SAFETY: slices hold `pixels` pixels; AVX2 detected.
+                    unsafe { swizzle_row_avx2(dst_slice, src_slice) };
                 } else {
                     swizzle_row_scalar(dst_slice, src_slice);
                 }

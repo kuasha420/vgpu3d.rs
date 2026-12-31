@@ -3,7 +3,8 @@
 //!
 //! Replaces the scattered per-module `OnceLock`s / registry reads for
 //! `Scanout`, `BltPipeline`, `BltEarlyFlush`, `BltPersistentMap`, `BltAvx2`,
-//! `FbAsync`, `LinearBackbuffer`, `TearCheck` and `VGPU_STATS_EVERY`. The
+//! `BltNtStore`, `FbAsync`, `LinearBackbuffer`, `TearCheck` and
+//! `VGPU_STATS_EVERY`. The
 //! registry value names, defaults, clamps and ODS log lines are unchanged; the
 //! active overrides are logged from `load`.
 
@@ -16,6 +17,9 @@ use crate::tr_log;
 pub const BLT_PIPELINE_MAX: u32 = 2;
 /// Default statistical log interval in frames.
 pub const STATS_EVERY_DEFAULT: u32 = 600;
+/// Default for `BltNtStore` non-temporal destination stores. Kept off until
+/// A/B on the KVM guest shows a win over ordinary AVX2 stores.
+pub const BLT_NT_STORE_DEFAULT: bool = false;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VgpuConfig {
@@ -29,6 +33,9 @@ pub struct VgpuConfig {
     pub blt_persistent_map: bool,
     /// `BltAvx2` (REG_DWORD, default 1).
     pub blt_avx2: bool,
+    /// `BltNtStore` (REG_DWORD) / `VGPU_BLT_NT_STORE`: non-temporal stores for
+    /// large (>= 1 MiB) blt copies/swizzles. Default off pending A/B.
+    pub blt_nt_store: bool,
     /// `FbAsync` (REG_DWORD, default 1).
     pub fb_async: bool,
     /// `LinearBackbuffer` (REG_DWORD): `Some(on)` forced, `None` = probe.
@@ -53,6 +60,7 @@ impl VgpuConfig {
             blt_early_flush: true,
             blt_persistent_map: true,
             blt_avx2: true,
+            blt_nt_store: BLT_NT_STORE_DEFAULT,
             fb_async: true,
             linear_backbuffer: None,
             tear_check: false,
@@ -90,6 +98,7 @@ impl VgpuConfig {
         blt_early_flush: bool,
         blt_persistent_map: bool,
         blt_avx2: bool,
+        blt_nt_store: bool,
         fb_async: bool,
         linear_backbuffer: Option<bool>,
         tear_check: bool,
@@ -102,6 +111,7 @@ impl VgpuConfig {
             blt_early_flush,
             blt_persistent_map,
             blt_avx2,
+            blt_nt_store,
             fb_async,
             linear_backbuffer,
             tear_check,
@@ -137,6 +147,15 @@ fn load() -> VgpuConfig {
     let blt_early_flush = os::reg_dword(c"BltEarlyFlush", 1) != 0;
     let blt_persistent_map = os::reg_dword(c"BltPersistentMap", 1) != 0;
     let blt_avx2 = os::reg_dword(c"BltAvx2", 1) != 0;
+    // Non-empty VGPU_BLT_NT_STORE wins over the registry value; anything whose
+    // first byte is not '0' means on (same precedence style as WsiShared).
+    let blt_nt_store = match os::getenv_a::<16>(c"VGPU_BLT_NT_STORE") {
+        Some(s) => s
+            .as_bytes()
+            .first()
+            .is_some_and(|&b| b != b'0'),
+        None => os::reg_dword(c"BltNtStore", u32::from(BLT_NT_STORE_DEFAULT)) != 0,
+    };
     let fb_async = os::reg_dword(c"FbAsync", 1) != 0;
     let linear_backbuffer = os::reg_dword_opt(c"LinearBackbuffer").map(|v| v != 0);
     let tear_check = os::reg_dword(c"TearCheck", 0) != 0;
@@ -158,6 +177,7 @@ fn load() -> VgpuConfig {
         blt_early_flush,
         blt_persistent_map,
         blt_avx2,
+        blt_nt_store,
         fb_async,
         linear_backbuffer,
         tear_check,
@@ -177,6 +197,10 @@ fn load() -> VgpuConfig {
     tr_log!(
         "vgpu: blt persistent map {}",
         if cfg.blt_persistent_map { "on" } else { "off" }
+    );
+    tr_log!(
+        "vgpu: blt NT stores {}",
+        if cfg.blt_nt_store { "on" } else { "off" }
     );
     if let Some(on) = cfg.linear_backbuffer {
         tr_log!(
@@ -230,6 +254,7 @@ mod tests {
             false,
             false,
             false,
+            false,
             Some(true),
             true,
             Some(1),
@@ -238,7 +263,13 @@ mod tests {
         assert_eq!(c.blt_pipeline, 2);
         assert_eq!(c.stats_every, 600);
         assert!(c.scanout_blob && c.tear_check);
-        assert!(!c.blt_early_flush && !c.blt_persistent_map && !c.blt_avx2 && !c.fb_async);
+        assert!(
+            !c.blt_early_flush
+                && !c.blt_persistent_map
+                && !c.blt_avx2
+                && !c.blt_nt_store
+                && !c.fb_async
+        );
         assert_eq!(c.linear_backbuffer, Some(true));
         assert!(!c.wsi_shared);
         let d = VgpuConfig::from_raw(
@@ -247,6 +278,7 @@ mod tests {
             true,
             true,
             true,
+            false,
             true,
             None,
             false,
@@ -264,6 +296,7 @@ mod tests {
         assert!(d.blt_early_flush);
         assert!(d.blt_persistent_map);
         assert!(d.blt_avx2);
+        assert_eq!(d.blt_nt_store, BLT_NT_STORE_DEFAULT);
         assert!(d.fb_async);
         assert_eq!(d.linear_backbuffer, None);
         assert!(!d.tear_check);

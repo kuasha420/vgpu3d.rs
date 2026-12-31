@@ -86,7 +86,7 @@ enabling an i686 build later needs no code change. Revisit only if the C
 | `vgpu3d-umd/src/lib.rs` | 6 | 4 | 0 |
 | `vgpu3d-umd/src/os.rs` | 11 | 2 | 2 |
 | `vgpu3d-umd/src/scanout.rs` | 0 | 1 | 0 |
-| `vgpu3d-umd/src/simd.rs` | 11 | 4 | 0 |
+| `vgpu3d-umd/src/simd.rs` | 38 | 13 | 0 |
 | `vgpu3d-umd/src/staging.rs` | 8 | 3 | 0 |
 | `vgpu3d-umd/src/stats.rs` | 7 | 5 | 0 |
 | `vgpu3d-umd/src/tearcheck.rs` | 13 | 2 | 0 |
@@ -407,14 +407,14 @@ Generated bindings (excluded): `vgpu3d-abi/src/triton.rs` (645 blocks/1737 unsaf
 | 841 | `unsafe { winapi::QueryPerformanceCounter(&mut bt[2]) };` | QueryPerformanceCounter writes through a valid stack pointer. |
 | 859 | `unsafe {` | src_bytes is the mapped readback frame; tearcheck |
 | 883 | `let dst_bytes = unsafe {` | dst_ptr is the coherent slot mapping (persistent or |
-| 937 | `unsafe { winapi::QueryPerformanceCounter(&mut bt[3]) };` | QueryPerformanceCounter writes through a valid stack pointer. |
-| 952 | `unsafe { winapi::QueryPerformanceCounter(&mut bt[4]) };` | QueryPerformanceCounter writes through a valid stack pointer. |
-| 954 | `unsafe { crate::stats::vgpu_blt_stats(d.Width, d.Height, bt.as_ptr()) };` | bt is a valid 5-element QPC timestamp array. |
-| 969 | `let req = unsafe { &*req };` | the test passes a valid single-allocation unlock request. |
-| 973 | `assert_eq!(unsafe { *req.phAllocations }, 7);` | phAllocations points at the slot's handle when built by |
-| 1002 | `let (hr, slot) = unsafe { LockedSlot::acquire(core::ptr::null_mut(), 5) };` | null device is rejected before any dereference. |
-| 1019 | `unsafe { retire_pending() };` | no device entries are queued in the test process, so |
-| 1034 | `unsafe { purge_device(0x1 as *mut tr::TRITON_DEVICE) };` | purge_device only takes the drain lock for a non-null |
+| 938 | `unsafe { winapi::QueryPerformanceCounter(&mut bt[3]) };` | QueryPerformanceCounter writes through a valid stack pointer. |
+| 953 | `unsafe { winapi::QueryPerformanceCounter(&mut bt[4]) };` | QueryPerformanceCounter writes through a valid stack pointer. |
+| 955 | `unsafe { crate::stats::vgpu_blt_stats(d.Width, d.Height, bt.as_ptr()) };` | bt is a valid 5-element QPC timestamp array. |
+| 970 | `let req = unsafe { &*req };` | the test passes a valid single-allocation unlock request. |
+| 974 | `assert_eq!(unsafe { *req.phAllocations }, 7);` | phAllocations points at the slot's handle when built by |
+| 1003 | `let (hr, slot) = unsafe { LockedSlot::acquire(core::ptr::null_mut(), 5) };` | null device is rejected before any dereference. |
+| 1020 | `unsafe { retire_pending() };` | no device entries are queued in the test process, so |
+| 1035 | `unsafe { purge_device(core::ptr::dangling_mut::<tr::TRITON_DEVICE>()) };` | purge_device only takes the drain lock for a non-null |
 
 ### `vgpu3d-umd/src/bridge.rs`
 
@@ -481,7 +481,7 @@ Generated bindings (excluded): `vgpu3d-abi/src/triton.rs` (645 blocks/1737 unsaf
 
 | Line | Code | SAFETY invariant |
 |---:|---|---|
-| 133 | `unsafe { winapi::GetSystemMetrics(winapi::SM_REMOTESESSION) != 0 }` | GetSystemMetrics takes an index constant and has no |
+| 143 | `unsafe { winapi::GetSystemMetrics(winapi::SM_REMOTESESSION) != 0 }` | GetSystemMetrics takes an index constant and has no |
 
 ### `vgpu3d-umd/src/device.rs`
 
@@ -686,17 +686,44 @@ Generated bindings (excluded): `vgpu3d-abi/src/triton.rs` (645 blocks/1737 unsaf
 
 | Line | Code | SAFETY invariant |
 |---:|---|---|
-| 116 | `unsafe {` | dst/src are valid slices of at least `n` bytes and do not |
-| 148 | `unsafe {` | dst/src are valid slices of at least `n` bytes and do not |
-| 196 | `unsafe { copy_from_gpu_sse41(d, src) };` | both slices have `len` bytes; feature detected above. |
-| 202 | `unsafe { copy_avx2(d, src) };` | both slices have `len` bytes; feature detected above. |
-| 324 | `unsafe {` | dst/src slices hold at least `pixels * 4` bytes; unaligned |
-| 349 | `unsafe {` | buf holds at least `pixels * 4` bytes; loads and stores access |
-| 369 | `unsafe { swizzle_row_ssse3(dst, src) };` | slices have equal pixel counts and SSSE3 was detected. |
-| 378 | `unsafe { swizzle_row_ssse3_in_place(buf) };` | buf length is 4-aligned pixels; SSSE3 was detected. |
-| 544 | `unsafe {` | both buffers hold `pixels` 4-byte pixels; SSSE3 detected. |
-| 589 | `unsafe { copy_avx2(&mut dst[..len], &buf[src_off..src_off + len]) };` | dst[..len] and src slice have len bytes; AVX2 detected. |
-| 634 | `unsafe { swizzle_row_ssse3(dst_slice, src_slice) };` | slices hold `pixels` pixels; SSSE3 detected. |
+| 202 | `unsafe {` | `_mm_sfence` has no memory operands and is available on every |
+| 243 | `unsafe {` | dst/src are valid slices of at least `n` bytes and do not |
+| 277 | `unsafe {` | dst/src are valid slices of at least `n` bytes and do not |
+| 317 | `unsafe {` | dst/src are valid slices of at least `n` bytes and do not |
+| 359 | `unsafe {` | the resolver only returns Sse41Wc/Avx2/Avx2Nt when the matching |
+| 391 | `unsafe { run_copy_kernel(kernel, d, src) };` | resolver checked the matching CPU feature for `kernel`; both |
+| 443 | `unsafe { run_copy_kernel(kernel, d, s) };` | resolver checked the matching CPU feature for `kernel`; |
+| 466 | `unsafe { run_copy_kernel(kernel, d, s) };` | resolver checked the matching CPU feature for `kernel`; |
+| 530 | `unsafe {` | dst/src slices hold at least `pixels * 4` bytes; unaligned |
+| 553 | `unsafe {` | buf holds at least `pixels * 4` bytes; loads and stores access |
+| 579 | `unsafe {` | dst/src slices hold at least `pixels * 4` bytes; all unaligned |
+| 625 | `unsafe {` | buf holds at least `pixels * 4` bytes; loads and stores access |
+| 676 | `unsafe { swizzle_row_avx2(dst, src) };` | dst/src hold `pixels` pixels; dst is not pixel-aligned so |
+| 683 | `unsafe {` | dst/src slices hold at least `pixels * 4` bytes; the head peel |
+| 734 | `unsafe { swizzle_row_avx2(dst, src) };` | dst/src hold `pixels` pixels; falls back to the unaligned |
+| 742 | `unsafe {` | dst/src slices hold at least `pixels * 4` bytes; the head peel |
+| 804 | `unsafe {` | dst/src slices hold at least `pixels * 4` bytes; the head peel |
+| 840 | `unsafe { swizzle_row_avx2(dst, src) };` | slices have equal pixel counts and AVX2 was detected. |
+| 843 | `unsafe { swizzle_row_ssse3(dst, src) };` | slices have equal pixel counts and SSSE3 was detected. |
+| 852 | `unsafe { swizzle_row_avx2_in_place(buf) };` | buf length is 4-aligned pixels; AVX2 was detected. |
+| 855 | `unsafe { swizzle_row_ssse3_in_place(buf) };` | buf length is 4-aligned pixels; SSSE3 was detected. |
+| 865 | `unsafe {` | the resolver only returns Avx2/Avx2Nt/Ssse3 when the matching |
+| 878 | `unsafe {` | the resolver only returns Avx2/Ssse3 when the matching runtime |
+| 944 | `unsafe { run_swizzle_kernel(kernel, d, s) };` | resolver checked the matching CPU feature for `kernel`; |
+| 967 | `unsafe { run_swizzle_kernel(kernel, d, s) };` | resolver checked the matching CPU feature for `kernel`; |
+| 1004 | `unsafe { run_swizzle_in_place_kernel(kernel, d) };` | resolver checked the matching CPU feature for `kernel`; |
+| 1018 | `unsafe { run_swizzle_in_place_kernel(kernel, d) };` | resolver checked the matching CPU feature for `kernel`; |
+| 1065 | `unsafe {` | resolver checked the fused kernel's CPU feature; both slices |
+| 1094 | `unsafe {` | resolver checked the fused kernel's CPU feature; row |
+| 1252 | `unsafe {` | both buffers hold `pixels` 4-byte pixels; SSSE3 detected. |
+| 1275 | `unsafe {` | slices hold `pixels` pixels and AVX2 is detected. |
+| 1292 | `unsafe { swizzle_row_avx2_in_place(&mut ip_buf[offset..]) };` | slice holds `pixels` pixels and AVX2 is detected. |
+| 1345 | `unsafe { copy_avx2(dst, &buf[src_off..src_off + len]) };` | dst and src slice have len bytes; AVX2 detected. |
+| 1356 | `unsafe { copy_avx2_nt(nt_dst, &buf[src_off..src_off + len]) };` | nt_dst and src slice have len bytes; AVX2 detected. |
+| 1483 | `unsafe {` | buf/slice hold `pixels` pixels; SSE4.1 detected. |
+| 1494 | `unsafe {` | buf/slice hold `pixels` pixels; AVX2 detected. |
+| 1579 | `unsafe { swizzle_row_ssse3(dst_slice, src_slice) };` | slices hold `pixels` pixels; SSSE3 detected. |
+| 1583 | `unsafe { swizzle_row_avx2(dst_slice, src_slice) };` | slices hold `pixels` pixels; AVX2 detected. |
 
 ### `vgpu3d-umd/src/staging.rs`
 

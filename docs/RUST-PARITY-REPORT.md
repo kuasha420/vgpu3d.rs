@@ -465,6 +465,7 @@ Full item table + evidence: `docs/RUST-REVIEW-RESOLUTION-2.md`.
 | Build | Area / commits | UMD MD5 | P1 dwm FPS | P1 flip FPS | fence µs | P2 supported | Gates |
 |---|---|---|---:|---:|---:|---|---|
 | 9126 | Round-2 fixes (`438856a`, `3c78cf6`, `ed8cf59`, `e2c5a5c`) | `5001227C3FA9D605C95B2FB3BC087A81` | 125.86 / 125.89 | 1400.71 / 1154.96 | 23.64 / 23.01 | cap 344 / torn 0 / corrupt 0 | R1,R2,R3,R4,R5,R6,P1,P2 all PASS (`results/20261231_step_9126_full7`) |
+| 9127 | Phase A blt SIMD (`29e8d60`): resolved copy kernels, AVX2 swizzle/fused WC, `BltNtStore` knob (default off after A/B) | `9FBCC62E9CB9BC8B1C49D70681F701DA` | 125.11 / 125.09 | 1326.09 / 1350.90 | 23.29 / 22.94 | cap 333 / torn 0 / corrupt 0 | full1: R1,R2,R3,R5,R6,P1,P2 PASS; R4 single-frame DSH-label capture transient → standalone R4 PASS ×2 (`results/20261231_step_9127_r4rerun4/5`); full2 discarded (host vLLM contention → QGA timeout/guest-agent wedge, environment only) |
 
 - **Fixes:** B1 `RETIRE_DRAIN` serializes `retire_pending`/`purge_device`/
   `dealloc_deferred` (+ unit test); B2 `select_vgpu_adapter` closes every
@@ -540,5 +541,130 @@ Full item table + evidence: `docs/RUST-REVIEW-RESOLUTION-2.md`.
   `5001227C…` (605,696 B), Venus `0310ABA6…` (2,785,280 B), KMD `151117E9…`,
   DXVK `FBCD7E8B…`/`07A07D32…`; DEV=OK/CM_PROB_NONE, GUARD=0, DWM running,
   RDP 3389 open, rollback `pkg_9125` present.
+- **Tree clean on `vgpu3d.rs`**; `main` untouched at `52bbf7f`; not pushed;
+  `upstream/` untouched.
+
+## Step 9127 — Phase A blt SIMD (resolved kernels, AVX2 swizzle + fused WC, NT knob)
+
+Shipped `1.0.26361.9127` on branch `vgpu3d.rs` (commit `29e8d60` + release
+INF/docs commit). Implements Phase A (#1/#2/#3) of the Rust perf options:
+`rust/vgpu3d-umd/src/simd.rs`, `blt.rs`, `config.rs`.
+
+- **#1 AVX2 cliff + per-row hoist:** `copy_rows` / `swizzle_rows` /
+  `swizzle_rows_in_place` resolve the kernel **once** before the row loop via
+  `resolve_copy_kernel` / `resolve_swizzle_kernel` (`CopyKernel { Sse41Wc,
+  Avx2, Avx2Nt, Slice }`, `SwizzleKernel { Avx2, Avx2Nt, Ssse3, Scalar }`),
+  using **total bytes `rows * row_bytes`** for the AVX2 4 KiB–16 MiB window so
+  narrow windows (< 1024 px, e.g. 800×600 / 960×1080) no longer fall back to
+  CRT memcpy per row. `have_avx2()/have_sse41()/have_ssse3()/
+  gpu_memory_uncached()/avx2_copy_enabled()/nt_store_enabled()` are hoisted
+  out of all loops. `swizzle_rows`/`swizzle_rows_in_place` take a single-call
+  fast path when `src_stride == dst_stride == row_bytes`.
+- **#2 256-bit AVX2 swizzle + fused 1-pass WC copy:** `swizzle_row_avx2` /
+  `swizzle_row_avx2_in_place` use `_mm256_shuffle_epi8`, unrolled 2× (64 B /
+  16 px per iteration) with 8-px / 4-px / scalar tails and runtime
+  avx2 → ssse3 → scalar dispatch. `copy_swizzle_row_avx2_wc` /
+  `copy_swizzle_row_sse41_wc` fuse `_mm256_stream_load_si256` (or
+  `_mm_stream_load_si128`) + `pshufb` in registers so
+  `swizzle && gpu_memory_uncached()` does one pass instead of copy + in-place
+  swizzle; wired into `blt.rs` via `simd::copy_swizzle_rows` (falls back to
+  copy + in-place swizzle when the CPU lacks SSE4.1/AVX2; row geometry and
+  orientation unchanged).
+- **#3 NT stores behind kill switch:** `copy_avx2_nt` and `swizzle_row_avx2_nt`
+  use `_mm256_stream_si256` (2× unrolled, dst 32-byte-aligned head peel, plain
+  tail) with a single `_mm_sfence()` after the block, only for total ≥ 1 MiB.
+  Gated by `VgpuConfig.blt_nt_store` (`HKLM\SOFTWARE\vgpu BltNtStore` /
+  `VGPU_BLT_NT_STORE`, env wins). **A/B showed NT is uniformly slower in this
+  guest** (see measured deltas below), so `BLT_NT_STORE_DEFAULT = false`; the
+  knob remains available for experiments/rollback.
+- **Unit tests:** 61/61 `vgpu3d-umd` host tests pass (new tests: kernel
+  resolution incl. total-bytes threshold/NT threshold/missing features; narrow
+  padded rows, 256 B pitch, odd strides, unaligned offsets, zero width and
+  bad geometry; AVX2 in-place/NT swizzle across widths/alignments; AVX2 NT
+  copy alignments; fused SSE4.1/AVX2 vs copy-then-swizzle byte-for-byte;
+  padded fused public path). Clippy windows-gnu `--all-targets -D warnings`
+  clean; `SKIP_BUILD=1 build/rust_ci.sh` (desensitize + budget + tests) clean;
+  `check_patches.sh` → `patches ok`. Unsafe budget 54 files, workspace 432
+  blocks / 375 unsafe fns / 3 unsafe impls (generated ABI 2415 / 2459);
+  `docs/RUST-UNSAFE-AUDIT.md` regenerated.
+- **Microbench (guest probe `probe_phaseA.exe`, session-0 QGA, D3D11 staging
+  via DXVK; p50 µs, payload GB/s in parentheses; warm = mapped repeat, cold =
+  GPU Copy + Map each iteration; host `VGPU_HOST_MEMORY` unset → cached):**
+
+| size | BGRA copy 9126 old w/c | BGRA copy 9127 AVX2 w/c | BGRA copy NT w/c | RGBA swizzle 9126 SSSE3 w/c | RGBA swizzle 9127 AVX2 w/c | RGBA swizzle NT w/c | fused AVX2 w/c |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 800×600 | 27.2 (70.6) / 69.9 (27.5) | 26.9 (71.4) / **55.8 (34.4)** | 61.3 (31.3) / 92.2 (20.8) | 34.8 (55.2) / 65.8 (29.2) | **26.6 (72.2) / 55.6 (34.5)** | 61.5 (31.2) / 90.5 (21.2) | 26.2 (73.3) / 56.2 (34.2) |
+| 1920×1080 | 103.4 (80.2) / 250.4 (33.1) | 103.2 (80.4) / 252.3 (32.9) | 180.0 (46.1) / 395.6 (21.0) | 135.3 (61.3) / 284.7 (29.1) | **106.6 (77.8) / 248.2 (33.4)** | 182.1 (45.5) / 405.9 (20.4) | 107.4 (77.2) / 255.0 (32.5) |
+| 2560×1440 | 314.4 (46.9) / 502.1 (29.4) | 302.6 (48.7) / 481.5 (30.6) | 327.9 (45.0) / 708.4 (20.8) | 366.3 (40.3) / 567.1 (26.0) | **294.1 (50.1) / 503.8 (29.3)** | 327.1 (45.1) / 709.1 (20.8) | 304.8 (48.4) / 472.3 (31.2) |
+
+  - Narrow 800×600 cold copy: **−20 % time / +25 % GB/s** (the cliff fix);
+    warm 27.2→26.9 µs (memcpy already L2-hot).
+  - RGBA swizzle: warm **−18–31 %** (800×600 34.8→26.6, 1080p 135.3→106.6,
+    1440p 366.3→294.1 µs); cold **−13–18 %**.
+  - Fused one-pass AVX2 vs two-pass AVX2 (e.g. `two_pass_avx2` 1080p cold
+    314.8 µs, 1440p 604.3 µs, 800×600 70.5 µs): **1.23–1.28× faster**; fused
+    vs copy-then-SSSE3 (`two_pass_sse_ssse3` 362.0 / 683.2 / 82.5 µs) is
+    1.42–1.53×.
+  - NT stores are a clear loss at every size (e.g. 1080p copy cold
+    252.3→395.6 µs = 1.57× slower; swizzle 248.2→405.9 = 1.64×; 1440p
+    481.5→708.4 = 1.47×; 800×600 55.8→92.2 = 1.65×; warm likewise 1.4–1.9×
+    slower). Decision: **default OFF**, rollback/experiment knob
+    `BltNtStore` / `VGPU_BLT_NT_STORE`.
+- **Real UMD A/B (`vgpu_bench`, 1-trial runs, host load ~4–6, noisy):**
+  default (NT off, AVX2 on) flip 1300 / 1376 / 1194 FPS; NT on 1376 / 1331
+  FPS; `BltAvx2=0` 1356 FPS; blt 719/526 default vs 739/616 NT vs 705 no-avx2;
+  no clear NT win (consistent with microbench) and no AVX2-off regression
+  signal beyond noise. 720p BGRA rows (5120 B) were already ≥ 4096 B so P1
+  metrics are within host-load noise.
+- **Build/deploy:** UMD built in `vgpu3d-builder-rust` with
+  `VGPU_TRITON_SRC=out/triton-mesa-p4` -> `out/umd3d-9127/vgpu_d3d11.dll`
+  614,400 B, md5 `9FBCC62E9CB9BC8B1C49D70681F701DA`; export table 45 names
+  (identical count to 9126). Venus `0310ABA66CA4EC7A2E46E45B4183A046`, KMD
+  `151117E9319C8C44108554618F81588E`, DXVK `FBCD7E8B…` / `07A07D32…`
+  unchanged. INF `DriverVer=12/31/2026,1.0.26361.9127`; `pkg_9127` =
+  `pkg_9126` + new UMD/INF only, signed, installed as `oem31.inf`; `pkg_9126`
+  (`oem30.inf`) rollback. `tests/common.py` pins 9127 + UMD md5 `9FBCC62E…`.
+- **Gates (`results/20261231_step_9127_full1`, overall FAIL only R4):**
+  R5 PASS (reset boot loaded, clean boot `14:38:38` dev=OK ver=1.0.26361.9127
+  guard=0, LogonUI 1000=0); R1 PASS (`VER=1.0.26361.9127 DEV=OK/CM_PROB_NONE
+  TESTSIGN=True GUARD=0 dwm=1 md5_mismatch=0`); R4 FAIL with the known
+  single-frame DSH-label capture transient (`dsh_label_frames=1 dark=231
+  patterns=0 bad=1`; the test only allows a stable ≥2-frame cluster) —
+  **standalone R4 reruns 4 and 5 PASS** (`results/20261231_step_9127_r4rerun4/5`,
+  21/21 non-black, label absent/icon-only or 2-frame stable as allowed);
+  P1 PASS (dwm 125.11/125.09, flip 1326.09/1350.90, fence p50 23.29/22.94 µs,
+  zero crashes/TDR; vs 9126 full7 dwm 125.86/125.89, flip 1400.71/1154.96,
+  fence 23.64/23.01 — flat-to-better within host load); P2 PASS (supported
+  torn 0 / corrupt 0, cap 333, ratio 0.0 %, legacy blt 14/75 known-expected,
+  flip/GL 4/4); R3 PASS (3×8, rendered 24/24, explorer 72/72, app_crashes 0,
+  dwm_restarts 0, tdr 0, 1 pre-existing WER re-queue); R2 PASS (App 1000/1001
+  since boot 0, TDR 0, System 2004 0, bugcheck 0, new_dumps 0); R6 PASS
+  (rc=0 wall 81 s, dev=OK ver=1.0.26361.9127, tdr=0 bugcheck=0
+  driver_crashes=0 shell_oom_events=0 new_dumps [], commit_free 48,516 MB).
+  A second bundle `full2` was discarded: host vLLM contention (~350 % host
+  CPU) caused QGA 5 s timeouts during P1 trial 2 (bench9090 crashed, P2 could
+  not start), and a standalone P1 rerun (`results/20261231_step_9127_p1rerun`)
+  hit the same host-load fence p50 outlier 36/25 µs; no driver/TDR/crash event
+  (`TDR4101=0, APP1000=0, BUGCHECK1001=0`); after a clean shutdown/start the
+  guest is healthy on 9127 (`DEV=OK`, `GUARD=0`, DWM running).
+- **RDP multi-resolution + ODS audit (`results/20261231_step_9127_rdp_vis`):**
+  1920x1080 → 1920x1129 → 1920x1080 with `+dynamic-resolution /gfx`;
+  non-black **100.0 %** all three cycles (means 220.07 / 224.83 / 229.44),
+  client alive each; post-state `GUARD=0 DEV=OK PROB=CM_PROB_NONE DWM=2`,
+  foreign `[]`. ODS `ods_ct_9127.log` 434 lines: **0** `adapter re-enum`,
+  **0** `reopen`, 0 `D3DKMTQueryResourceInfo failed`, 0 `OpenResource failed`,
+  0 `share handle private data`; 27 cross-session QRI misses resolved via
+  Venus handle. `sharetest` cross-process shared texture PASS (pixels B=bf
+  G=80 R=40 A=ff, cross-process open OK).
+- **vkcube (`results/20261231_step_9127_vk`, 1000 frames 1280x720,
+  `vk_bench`, host load 4.5):** pm0 **695.8 FPS**, pm1 **719.8 FPS** vs 9126
+  pm0 670–697 / pm1 684–699 FPS; vs 9124 baseline 526.8 / 543.6 → P4
+  shared-texture WSI gains retained, no fallback blit loop.
+- **Rollback:** `BltNtStore=0` (default) / `VGPU_BLT_NT_STORE=0` for the NT
+  path, `BltAvx2=0` for the AVX2 copy knob; `pkg_9126` (`oem30.inf`) is the
+  rollback package.
+- **Guest end state:** 9127 (`oem31.inf`), UMD `9FBCC62E…`, Venus `0310ABA6…`,
+  KMD `151117E9…`, DXVK `FBCD7E8B…`/`07A07D32…`; DEV=OK/CM_PROB_NONE,
+  GUARD=0, DWM running, RDP 3389 open; `pkg_9126` present.
 - **Tree clean on `vgpu3d.rs`**; `main` untouched at `52bbf7f`; not pushed;
   `upstream/` untouched.
