@@ -2103,7 +2103,7 @@ index d34f523..0089072 100644
 +      QueryPerformanceFrequency(&f);
 +      freq = f.QuadPart > 0 ? f.QuadPart : 1;
 +   }
-+   return (uint64_t)((unsigned __int128)freq * us / 1000000);
++   return ((uint64_t)freq / 1000000ULL) * us + (((uint64_t)freq % 1000000ULL) * us) / 1000000ULL;
 +}
 +#endif
 +
@@ -3671,7 +3671,7 @@ index 0acb349..5a54441 100644
 +   }
 +   LARGE_INTEGER counter;
 +   QueryPerformanceCounter(&counter);
-+   return (uint64_t)((unsigned __int128)counter.QuadPart * 1000000 / freq);
++   return ((uint64_t)counter.QuadPart / (uint64_t)freq) * 1000000ULL + (((uint64_t)counter.QuadPart % (uint64_t)freq) * 1000000ULL) / (uint64_t)freq;
 +}
 +
 +static inline bool
