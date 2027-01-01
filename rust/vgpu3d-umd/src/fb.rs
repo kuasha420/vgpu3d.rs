@@ -66,15 +66,15 @@ impl PresenterMode {
 /// and y increasing down (D3D11 box convention). Both the full-frame and the
 /// dirty-rect paths normalise through this one type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PresentRegion {
-    x0: i32,
-    y0: i32,
-    x1: i32,
-    y1: i32,
+pub(crate) struct PresentRegion {
+    pub(crate) x0: i32,
+    pub(crate) y0: i32,
+    pub(crate) x1: i32,
+    pub(crate) y1: i32,
 }
 
 impl PresentRegion {
-    fn full(width: u32, height: u32) -> Option<Self> {
+    pub(crate) fn full(width: u32, height: u32) -> Option<Self> {
         if width == 0 || height == 0 {
             None
         } else {
@@ -89,7 +89,7 @@ impl PresentRegion {
 
     /// Bounding box of `rects`, clipped to `width`x`height` exactly like the
     /// old inline loop (including ignoring inverted/empty rects).
-    fn from_rects(rects: &[Rect], width: u32, height: u32) -> Option<Self> {
+    pub(crate) fn from_rects(rects: &[Rect], width: u32, height: u32) -> Option<Self> {
         if width == 0 || height == 0 || rects.is_empty() {
             return None;
         }
@@ -112,19 +112,33 @@ impl PresentRegion {
         }
     }
 
-    fn width(&self) -> u32 {
+    pub(crate) fn width(&self) -> u32 {
         (self.x1 - self.x0).max(0) as u32
     }
 
-    fn height(&self) -> u32 {
+    pub(crate) fn height(&self) -> u32 {
         (self.y1 - self.y0).max(0) as u32
     }
 
-    fn area(&self) -> u64 {
+    pub(crate) fn area(&self) -> u64 {
         self.width() as u64 * self.height() as u64
     }
 
-    fn to_box(self) -> tr::D3D11_BOX {
+    /// Smallest region containing both `self` and `other`.
+    pub(crate) fn union(self, other: Self) -> Self {
+        Self {
+            x0: self.x0.min(other.x0),
+            y0: self.y0.min(other.y0),
+            x1: self.x1.max(other.x1),
+            y1: self.y1.max(other.y1),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.x1 <= self.x0 || self.y1 <= self.y0
+    }
+
+    pub(crate) fn to_box(self) -> tr::D3D11_BOX {
         // SAFETY: zero-initialises this POD C struct/stack buffer.
         let mut b: tr::D3D11_BOX = unsafe { zeroed() };
         b.left = self.x0 as u32;
@@ -694,15 +708,52 @@ unsafe fn fb_async_setup(p_d: *mut tr::TRITON_DEVICE, sd: &tr::D3D11_TEXTURE2D_D
     false
 }
 
+/// #7 coalescing decision for the unstarted tail job when all ring slots are
+/// busy: a tail box inside the new box is redundant and dropped (pre-9129);
+/// with `FbDirtyUnion` on, any other tail box is merged by bounding-box union
+/// so its dirty pixels are preserved while reusing its slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TailMerge {
+    region: PresentRegion,
+    dropped: bool,
+}
+
+fn merge_queued_tail(
+    current: PresentRegion,
+    last: PresentRegion,
+    union_enabled: bool,
+) -> Option<TailMerge> {
+    if last.is_empty() {
+        return None;
+    }
+    let contained = last.x0 >= current.x0
+        && last.y0 >= current.y0
+        && last.x1 <= current.x1
+        && last.y1 <= current.y1;
+    if contained {
+        Some(TailMerge {
+            region: current,
+            dropped: true,
+        })
+    } else if union_enabled {
+        Some(TailMerge {
+            region: current.union(last),
+            dropped: false,
+        })
+    } else {
+        None
+    }
+}
+
 /// Queues the readback of the box and hands it to the worker. Takes a free
-/// slot; with none free, a queued job the worker has not started whose box
-/// lies inside this one is dropped and its slot reused.
+/// slot; with none free, the queued tail job is dropped when its box lies
+/// inside this one, or merged by bounding-box union when `FbDirtyUnion` is on.
 unsafe fn fb_async_present(
     p_d: *mut tr::TRITON_DEVICE,
     src: *mut tr::TRITON_RESOURCE,
     region: PresentRegion,
 ) -> bool {
-    let (x0, y0, x1, y1) = (region.x0, region.y0, region.x1, region.y1);
+    let mut region = region;
     let mut slot: usize = VGPU_FB_RING;
     {
         let mut st = lock_state();
@@ -715,10 +766,23 @@ unsafe fn fb_async_present(
             if slot == VGPU_FB_RING && st.count >= 2 {
                 let last_idx = ((st.head + st.count - 1) as usize) % VGPU_FB_RING;
                 let last = *st.jobs.get(last_idx).unwrap_or(&FbJob::zero());
-                if last.x0 >= x0 && last.y0 >= y0 && last.x1 <= x1 && last.y1 <= y1 {
+                let last_region = PresentRegion {
+                    x0: last.x0,
+                    y0: last.y0,
+                    x1: last.x1,
+                    y1: last.y1,
+                };
+                if let Some(merge) = merge_queued_tail(
+                    region,
+                    last_region,
+                    crate::config::config().fb_dirty_union,
+                ) {
                     slot = last.slot as usize;
                     st.count -= 1;
-                    st.dropped += 1;
+                    if merge.dropped {
+                        st.dropped += 1;
+                    }
+                    region = merge.region;
                 }
             }
             if slot != VGPU_FB_RING {
@@ -744,6 +808,7 @@ unsafe fn fb_async_present(
         }
     }
 
+    let (x0, y0, x1, y1) = (region.x0, region.y0, region.x1, region.y1);
     let mut job = FbJob {
         x0,
         y0,
@@ -1412,6 +1477,36 @@ mod tests {
             3
         )
         .is_none());
+    }
+
+    #[test]
+    fn present_region_union_and_tail_merge() {
+        let a = PresentRegion { x0: 1, y0: 2, x1: 4, y1: 6 };
+        let b = PresentRegion { x0: 3, y0: 0, x1: 8, y1: 3 };
+        assert_eq!(a.union(b), PresentRegion { x0: 1, y0: 0, x1: 8, y1: 6 });
+        assert!(!a.is_empty());
+        assert!(PresentRegion { x0: 2, y0: 0, x1: 2, y1: 9 }.is_empty());
+
+        let cur = PresentRegion { x0: 10, y0: 10, x1: 20, y1: 20 };
+        let inside = PresentRegion { x0: 12, y0: 12, x1: 18, y1: 18 };
+        let overlap = PresentRegion { x0: 15, y0: 15, x1: 30, y1: 25 };
+        let disjoint = PresentRegion { x0: 0, y0: 0, x1: 5, y1: 5 };
+        // A contained tail is redundant (dropped) in both modes.
+        let m = merge_queued_tail(cur, inside, false).unwrap();
+        assert_eq!(m.region, cur);
+        assert!(m.dropped);
+        // Off: overlapping tail is not merged (the pre-9129 wait path).
+        assert!(merge_queued_tail(cur, overlap, false).is_none());
+        assert!(merge_queued_tail(cur, disjoint, false).is_none());
+        // On: union bounding box, no pixels dropped.
+        let m = merge_queued_tail(cur, overlap, true).unwrap();
+        assert_eq!(m.region, PresentRegion { x0: 10, y0: 10, x1: 30, y1: 25 });
+        assert!(!m.dropped);
+        let m = merge_queued_tail(cur, disjoint, true).unwrap();
+        assert_eq!(m.region, PresentRegion { x0: 0, y0: 0, x1: 20, y1: 20 });
+        assert!(!m.dropped);
+        // Empty tail boxes are ignored.
+        assert!(merge_queued_tail(cur, PresentRegion { x0: 0, y0: 0, x1: 0, y1: 0 }, true).is_none());
     }
 
     #[test]

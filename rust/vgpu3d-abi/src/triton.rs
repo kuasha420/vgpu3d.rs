@@ -529,6 +529,7 @@ pub const TRITON_PRESENT_DRAIN_MS: u32 = 6100;
 pub const TRITON_D3D11_MISC_LINEAR_EXPORT: u32 = 0;
 pub const VGPU_BLT_SOURCE_RING: u32 = 3;
 pub const VGPU_BLT_STAGING_RING: u32 = 3;
+pub const VGPU_BLT_DIRTY_AGE: u32 = 3;
 pub const TRITON_IL_CACHE_SIZE: u32 = 8;
 pub const TRITON_SHARED_MAX_PLANES: u32 = 4;
 pub const TRITON_HOSTCAP_D3D12: u32 = 1;
@@ -28478,10 +28479,17 @@ pub struct TRITON_RESOURCE {
     pub vgpuBltFrames: UINT,
     pub vgpuFastRun: UINT,
     pub vgpuLastBltQpc: LONGLONG,
+    pub vgpuDirtyValid: BOOL,
+    pub vgpuDirtyW: UINT,
+    pub vgpuDirtyH: UINT,
+    pub vgpuDirtyBox: [LONG; 12usize],
+    pub vgpuDirtyNext: UINT,
+    pub vgpuStageBox: [LONG; 12usize],
+    pub vgpuStageBoxValid: [BOOL; 3usize],
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
-    ["Size of TRITON_RESOURCE"][::core::mem::size_of::<TRITON_RESOURCE>() - 232usize];
+    ["Size of TRITON_RESOURCE"][::core::mem::size_of::<TRITON_RESOURCE>() - 360usize];
     ["Alignment of TRITON_RESOURCE"][::core::mem::align_of::<TRITON_RESOURCE>() - 8usize];
     ["Offset of field: TRITON_RESOURCE::hRTResource"]
         [::core::mem::offset_of!(TRITON_RESOURCE, hRTResource) - 0usize];
@@ -28549,6 +28557,20 @@ const _: () = {
         [::core::mem::offset_of!(TRITON_RESOURCE, vgpuFastRun) - 216usize];
     ["Offset of field: TRITON_RESOURCE::vgpuLastBltQpc"]
         [::core::mem::offset_of!(TRITON_RESOURCE, vgpuLastBltQpc) - 224usize];
+    ["Offset of field: TRITON_RESOURCE::vgpuDirtyValid"]
+        [::core::mem::offset_of!(TRITON_RESOURCE, vgpuDirtyValid) - 232usize];
+    ["Offset of field: TRITON_RESOURCE::vgpuDirtyW"]
+        [::core::mem::offset_of!(TRITON_RESOURCE, vgpuDirtyW) - 236usize];
+    ["Offset of field: TRITON_RESOURCE::vgpuDirtyH"]
+        [::core::mem::offset_of!(TRITON_RESOURCE, vgpuDirtyH) - 240usize];
+    ["Offset of field: TRITON_RESOURCE::vgpuDirtyBox"]
+        [::core::mem::offset_of!(TRITON_RESOURCE, vgpuDirtyBox) - 244usize];
+    ["Offset of field: TRITON_RESOURCE::vgpuDirtyNext"]
+        [::core::mem::offset_of!(TRITON_RESOURCE, vgpuDirtyNext) - 292usize];
+    ["Offset of field: TRITON_RESOURCE::vgpuStageBox"]
+        [::core::mem::offset_of!(TRITON_RESOURCE, vgpuStageBox) - 296usize];
+    ["Offset of field: TRITON_RESOURCE::vgpuStageBoxValid"]
+        [::core::mem::offset_of!(TRITON_RESOURCE, vgpuStageBoxValid) - 344usize];
 };
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]

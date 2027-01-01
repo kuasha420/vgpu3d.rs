@@ -467,6 +467,7 @@ Full item table + evidence: `docs/RUST-REVIEW-RESOLUTION-2.md`.
 | 9126 | Round-2 fixes (`438856a`, `3c78cf6`, `ed8cf59`, `e2c5a5c`) | `5001227C3FA9D605C95B2FB3BC087A81` | 125.86 / 125.89 | 1400.71 / 1154.96 | 23.64 / 23.01 | cap 344 / torn 0 / corrupt 0 | R1,R2,R3,R4,R5,R6,P1,P2 all PASS (`results/20261231_step_9126_full7`) |
 | 9127 | Phase A blt SIMD (`29e8d60`): resolved copy kernels, AVX2 swizzle/fused WC, `BltNtStore` knob (default off after A/B) | `9FBCC62E9CB9BC8B1C49D70681F701DA` | 125.11 / 125.09 | 1326.09 / 1350.90 | 23.29 / 22.94 | cap 333 / torn 0 / corrupt 0 | full1: R1,R2,R3,R5,R6,P1,P2 PASS; R4 single-frame DSH-label capture transient → standalone R4 PASS ×2 (`results/20261231_step_9127_r4rerun4/5`); full2 discarded (host vLLM contention → QGA timeout/guest-agent wedge, environment only) |
 | 9128 | Phase B (`e047df7`): fb `SetEventOnCompletion` wait with timer-loop fallback + blt pipeline hysteresis and flush gating (`BltHysteresis`, `FbEventWait`) | `5ADB8A93EC87D34D64FFB0A43F99E864` | 126.30 / 126.06 | 1449.24 / 1430.02 | 23.94 / 26.07 | cap 323 / torn 0 / corrupt 0 | all 7 PASS (`results/20261231_step_9128_full1`, wall 1214.8 s; run with `--with-lowmem`) |
+| 9129 | Phase C (`1245f97`): dirty-rect coalescing `FbDirtyUnion` + partial blts `BltDirtyRects` (both default OFF; DDI supplies no dirty rects on Win11/DXVK) | `428917736081DE73255C0164E6FA33CF` | 125.94 / 126.02 | 1272.95 / 1497.63 | 21 / 24 | cap 333 / torn 0 / corrupt 0 | all 8 PASS (`results/20261231_step_9129_full1`, wall 1164.8 s; `--with-lowmem`) |
 
 - **Fixes:** B1 `RETIRE_DRAIN` serializes `retire_pending`/`purge_device`/
   `dealloc_deferred` (+ unit test); B2 `select_vgpu_adapter` closes every
@@ -810,5 +811,132 @@ options: `rust/vgpu3d-umd/src/fb.rs`, `blt.rs`, `os.rs`, `winapi.rs`,
 - **Guest end state:** 9128 (`oem32.inf`), UMD `5ADB8A93…` (616,448 B),
   Venus `0310ABA6…`, KMD `151117E9…`; DEV=OK/CM_PROB_NONE, GUARD=0, DWM
   running, RDP 3389 open; `pkg_9127` (`oem31.inf`) and `pkg_9126` present.
+- **Tree clean on `vgpu3d.rs`**; `main` untouched at `52bbf7f`; not pushed;
+  `upstream/` untouched.
+
+## Step 9129 — Phase C dirty-rect coalescing + partial blits (infrastructure; knobs default off)
+
+Shipped `1.0.26361.9129` on branch `vgpu3d.rs` (code commit `1245f97` +
+release INF/docs commit). Implements Phase C (#6/#7) of the Rust perf
+options: `rust/vgpu3d-umd/src/blt.rs`, `fb.rs`, `config.rs`,
+`rust/vgpu3d-abi/src/triton.rs`, `patches/triton-mesa-vgpu-m1.patch`,
+`src/umd3d/vgpu_triton_backend.c`.
+
+- **#7 queued-tail dirty-rect coalescing (`FbDirtyUnion`, default OFF):**
+  in `fb_async_present`, when the 3-slot ring is full the unstarted tail
+  job is dropped only if strictly contained in the new region (pre-9129
+  behaviour). With `FbDirtyUnion` on, any non-contained tail is merged by
+  bounding-box union (`PresentRegion::union`) and its slot reused
+  (`TailMerge` / `merge_queued_tail`, `st.count -= 1`), so dirty pixels
+  are preserved without waiting on `CV_DONE`; off keeps the original
+  `CV_DONE` wait with its 1000 ms timeout. Kill switch
+  `FbDirtyUnion=0` / `VGPU_FB_DIRTY_UNION=0`, logged at load as
+  `vgpu: fb dirty union off` (on: `vgpu: fb dirty union on`).
+- **#6 dirty-rect partial blts with 3-slot buffer age (`BltDirtyRects`,
+  default OFF):** `TRITON_RESOURCE` gains `vgpuDirtyValid`,
+  `vgpuDirtyW/H`, `vgpuDirtyBox[3*4]`, `vgpuDirtyNext`, `vgpuStageBox[3*4]`
+  and `vgpuStageBoxValid[3]` (zeroed in `tritonCreateResource`; bindgen
+  offsets 232/236/240/244/292/296/344, size 360). The Present1 caller
+  passes `pArgs->pDirtyRects` / `pArgs->DirtyRects` to
+  `vgpuBltSource(pD, src, &async, allowPipeline, rects, nrects)`;
+  plain `Present` passes `NULL, 0`. In `blt.rs`, the current frame's
+  bounding box plus the previous two frames' boxes is unioned
+  (`union_dirty_history`), capped to full-frame when the target staging
+  slot was never primed or the union exceeds 60 % (`BLT_DIRTY_MAX_PCT`)
+  or none of the rects clip, and copied with a `D3D11_BOX` in
+  `CopySubresourceRegion` + sub-rect `copy_rows` / `swizzle_rows` into
+  `dst_bytes` (`subrect_span`); the readback uses the stored per-slot
+  `vgpuStageBox` so the coherent slot stays complete for this and the
+  next two frames. Resize clears the history. Kill switch
+  `BltDirtyRects=0` / `VGPU_BLT_DIRTY_RECTS=0`, logged at load as
+  `vgpu: blt dirty rects off (full frame)` (on: `vgpu: blt dirty rects on`).
+- **Unit tests:** abi 3/3, `vgpu3d-umd` **67/67** (4 new:
+  `dirty_box_helpers_and_history_union`,
+  `dirty_region_fallback_threshold_and_unprimed_slot`,
+  `subrect_span_clips_geometry`, `present_region_union_and_tail_merge`),
+  xtask 6/6; clippy windows-gnu `--all-targets -D warnings` clean;
+  `SKIP_BUILD=1 build/rust_ci.sh` clean; `check_patches.sh` → `patches ok`
+  (`triton-mesa-vgpu-m1.patch` regenerated from the cleaned C tree,
+  p4-wsi applies unchanged). Unsafe budget 54 files, **440 blocks / 376
+  unsafe fns / 3 impls** (was 439/376/3; `blt.rs` +1 block; generated ABI
+  2415/2459); `docs/RUST-UNSAFE-AUDIT.md` regenerated.
+- **A/B and DDI limitation (guest 9129):** `results/20261231_step_9129_ab3/phasec_ab.json`
+  (`dirty_probe.exe` calling `IDXGISwapChain1::Present1` with one 96×96
+  dirty rect, 1280×720 windowed FLIP_SEQUENTIAL, `--sleep-ms 8`, knobs
+  off/on 2 trials each):
+
+| mode | trials | fps | interval mean / p50 / p99 ms | call mean ms | blt wait µs | blt copy µs | blt gap µs |
+|---|---:|---:|---|---:|---:|---:|---:|
+| BltDirtyRects off | 2 | 62.19 | 16.06 / 15.89 / 17.11 | 1.48 | 36.6 | 339.1 | 16000.5 |
+| BltDirtyRects on | 2 | 62.80 | 15.90 / 15.91 / 16.49 | 1.23 | 26.0 | 323.7 | 15645.7 |
+
+  The run was sleep-capped (~62 FPS) and the differences are noise, not a
+  win. A C-side trace of the DDI call showed `tritonDxgiPresent1` receives
+  `DirtyRects=0` and `pDirtyRects=NULL` on every call even when the app
+  passes a rect (raw struct reads: present flags=1, dirty count=0), and the
+  blt debug trace showed `nrects=0` / full-frame copy every frame. The
+  probe loads system `dxgi.dll` + the DriverStore `dxvk_d3d11.dll`,
+  `dxvk_dxgi.dll`, `vulkan_virtio.dll`; windowed flip-sequential,
+  flip-discard (+tearing), composition and fullscreen variants all gave
+  the same zero rects — on this Win11/DXVK stack the DXGI runtime consumes
+  app dirty rects and does not forward them to the UMD DXGI DDI. The
+  presentable/fb-async path was not reached by the probe (`fb_off`/`fb_on`
+  null). Therefore both knobs stay **default OFF**, the full-frame path is
+  unchanged, and the #6/#7 code is verified by host unit tests only; there
+  is no end-to-end gain to claim on this stack. No dirty-rect probe
+  remained in the tree (temporary debug logs removed before release).
+- **Build/deploy:** UMD built in `vgpu3d-builder-rust` with
+  `VGPU_TRITON_SRC=out/triton-mesa-p4` → `out/umd3d-9129/vgpu_d3d11.dll`
+  **621,568 B**, md5 **`428917736081DE73255C0164E6FA33CF`**; export table
+  45 names (`Number in Export Address Table 0x2d`, unchanged). Venus
+  `0310ABA66CA4EC7A2E46E45B4183A046`, KMD
+  `151117E9319C8C44108554618F81588E`, DXVK unchanged. INF
+  `DriverVer=12/31/2026,1.0.26361.9129`; `pkg_9129` = `pkg_9128` + new
+  UMD/INF only, signed, installed as `oem33.inf`; `pkg_9128` (`oem32.inf`)
+  rollback. `tests/common.py` pins 9129 + UMD md5 `42891773…`.
+- **Gates (`results/20261231_step_9129_full1`, wall 1164.8 s,
+  `--with-lowmem`; all 8 PASS):** R5 PASS (reset boot refused once
+  guard=2, clean boot `21:08:03` dev=OK ver=1.0.26361.9129 guard=0,
+  LogonUI 1000=0); R1 PASS (`VER=1.0.26361.9129 DEV=OK/CM_PROB_NONE
+  TESTSIGN=True GUARD=0 dwm=1 md5_mismatch=0`); R4 PASS (frames=21,
+  nonblack 21/21, dsh_label_frames=2, dark 230–230, patterns 1, bad 0,
+  icon-only 19, edge 1, clock 1); P1 PASS (dwm 125.945/126.021, flip
+  1272.948/1497.632, fence p50 21/24 µs, zero crashes/TDR; extras:
+  blt_720p 711.17/664.01, gl_720p 374.58/347.98, d2d_2k 514.66/606.56,
+  drawcalls_2k 1950.30/1670.03, cl_fp32 513.86/508.91, flip_3buf
+  1190.62/1448.68; suite wall 13.52/8.63 s); P2 PASS (modes 5, supported
+  cap 333, torn 0, ratio 0.0 %, corrupt 0; legacy blt 27/76 = 35.5 %
+  known-expected; flip/GL 4/4); R3 PASS (runs 3, rendered 24/24, explorer
+  72/72, app_crashes 0, dwm_restarts 0, tdr 0, 1 stale WER re-queue);
+  R2 PASS (App 1000/1001 since boot 0, stale_wer 5, TDR 4101 0, System
+  2004 0, bugcheck 1001 0, new_dumps 0, newest dump dwm.exe.5264 @18:41:35
+  stale, boot unchanged 21:08:03.5); R6 PASS (rc=0 wall 74 s, dev=OK
+  ver=1.0.26361.9129, tdr=0 bugcheck=0 driver_crashes=0 shell_oom_events=0
+  sys2004=1 stale_wer=0 new_dumps [], commit_free 48,378 MB).
+- **RDP multi-resolution + ODS audit (`results/20261231_step_9129_rdp_vis`):**
+  1920x1080 → 1920x1129 → 1920x1080 with `+dynamic-resolution /gfx`;
+  non-black **100.0 %** all three cycles (means 220.07 / 224.84 /
+  229.40), client alive each; post-state `GUARD=0 DEV=OK
+  PROB=CM_PROB_NONE DWM=2`, logoff 2/3, foreign `[]`. ODS
+  `ods_ct_9129.log` 498 lines: **0** `adapter re-enum`, **0** `reopen`,
+  0 `D3DKMTQueryResourceInfo failed`, 0 `OpenResource failed`, 0 `share
+  handle private data`; 18 cross-session QRI misses all resolved via
+  Venus handle. `sharetest` cross-process shared texture PASS (pixels
+  B=bf G=80 R=40 A=ff, child exit 0). Screenshot 1920x1129 visually
+  rendered (Win11 desktop, Edge + DSH windows, taskbar/clock, no
+  artifacts).
+- **vkcube (`results/20261231_step_9129_vk`, 1000 frames 1280x720,
+  `vk_bench`, pm0/pm1):** pm0 **884.4 FPS** (span 1.130 s), pm1 **860.0
+  FPS** (span 1.162 s); present p50/p95/p99 pm0 996.5/1732.8/2697.4 µs
+  (last 500), pm1 953.1/1601.1/2140.1 µs; vs 9128 735.6 / 823.3 FPS
+  (host load differed; directional only, not a controlled A/B).
+- **Rollback:** `BltDirtyRects=0` / `VGPU_BLT_DIRTY_RECTS=0`,
+  `FbDirtyUnion=0` / `VGPU_FB_DIRTY_UNION=0` (both default off already);
+  prior Phase B knobs unchanged; `pkg_9128` (`oem32.inf`) is the rollback
+  package.
+- **Guest end state:** 9129 (`oem33.inf`), UMD `42891773…` (621,568 B),
+  Venus `0310ABA6…`, KMD `151117E9…`; DEV=OK/CM_PROB_NONE, GUARD=0, DWM
+  running, RDP 3389 open, foreign clients `[]`, no harness sessions;
+  `pkg_9128` (`oem32.inf`) present.
 - **Tree clean on `vgpu3d.rs`**; `main` untouched at `52bbf7f`; not pushed;
   `upstream/` untouched.

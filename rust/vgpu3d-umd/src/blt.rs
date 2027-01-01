@@ -473,6 +473,135 @@ fn blt_persistent_map() -> bool {
     crate::config::config().blt_persistent_map
 }
 
+/// #6 dirty-rect partial blts: frame-age ring depth and full-frame fallback
+/// threshold (percent of the frame area).
+const BLT_DIRTY_AGE: usize = 3;
+const BLT_DIRTY_MAX_PCT: u64 = 60;
+
+/// Reads box `idx` (x0,y0,x1,y1) from a flat 4*age LONG array; empty/invalid
+/// boxes are `None`.
+fn box_at(storage: &[i32], idx: usize) -> Option<crate::fb::PresentRegion> {
+    let base = idx.checked_mul(4)?;
+    let x0 = *storage.get(base)?;
+    let y0 = *storage.get(base + 1)?;
+    let x1 = *storage.get(base + 2)?;
+    let y1 = *storage.get(base + 3)?;
+    if x1 <= x0 || y1 <= y0 {
+        None
+    } else {
+        Some(crate::fb::PresentRegion { x0, y0, x1, y1 })
+    }
+}
+
+/// Stores `region` into box `idx` of a flat 4*age LONG array.
+fn store_box(storage: &mut [i32], idx: usize, region: crate::fb::PresentRegion) {
+    let Some(base) = idx.checked_mul(4) else {
+        return;
+    };
+    let vals = [region.x0, region.y0, region.x1, region.y1];
+    for (k, v) in vals.iter().enumerate() {
+        if let Some(slot) = storage.get_mut(base + k) {
+            *slot = *v;
+        }
+    }
+}
+
+/// Resets all dirty-rect and staging-box tracking on `src`.
+fn reset_dirty_history(src: &mut tr::TRITON_RESOURCE) {
+    src.vgpuDirtyValid = 0;
+    src.vgpuDirtyW = 0;
+    src.vgpuDirtyH = 0;
+    src.vgpuDirtyBox.fill(0);
+    src.vgpuDirtyNext = 0;
+    src.vgpuStageBox.fill(0);
+    src.vgpuStageBoxValid.fill(0);
+}
+
+/// Current frame's dirty bounding box clipped to the frame. No rects, or rects
+/// that clip to nothing, mean the whole frame (safe fallback).
+fn dirty_box_from_rects(
+    rects: *const crate::fb::Rect,
+    nrects: u32,
+    width: u32,
+    height: u32,
+) -> Option<crate::fb::PresentRegion> {
+    let full = crate::fb::PresentRegion::full(width, height)?;
+    if rects.is_null() || nrects == 0 {
+        return Some(full);
+    }
+    // SAFETY: the caller passes nrects RECTs at rects when rects is non-null.
+    let slice = unsafe { core::slice::from_raw_parts(rects, nrects as usize) };
+    Some(crate::fb::PresentRegion::from_rects(slice, width, height).unwrap_or(full))
+}
+
+/// Bounding box of `current` and the two most recent stored frame boxes; ring
+/// slot `next` is the oldest (3 presents ago) and is about to be overwritten.
+fn union_dirty_history(
+    storage: &[i32],
+    next: usize,
+    current: crate::fb::PresentRegion,
+) -> crate::fb::PresentRegion {
+    let mut region = current;
+    for k in 1..=2 {
+        let idx = (next + k) % BLT_DIRTY_AGE;
+        if let Some(b) = box_at(storage, idx) {
+            region = region.union(b);
+        }
+    }
+    region
+}
+
+/// Chooses the partial copy region: the union unless the target staging slot
+/// is not primed yet (never written since allocation/resize: full copy needed)
+/// or the union covers more than 60 % of the frame.
+fn cap_dirty_region(
+    union: crate::fb::PresentRegion,
+    full: crate::fb::PresentRegion,
+    slot_primed: bool,
+) -> crate::fb::PresentRegion {
+    if !slot_primed || union.area() * 100 > full.area() * BLT_DIRTY_MAX_PCT {
+        full
+    } else {
+        union
+    }
+}
+
+/// Byte spans for reading `region` out of a full `width`x`height` 32-bit
+/// source (pitch `pitch`) and writing it into a full row-bytes destination.
+/// Returns (dst_off, dst_end, src_off, src_end).
+fn subrect_span(
+    row_bytes: usize,
+    pitch: usize,
+    width: usize,
+    height: usize,
+    region: crate::fb::PresentRegion,
+) -> Option<(usize, usize, usize, usize)> {
+    if region.x0 < 0 || region.y0 < 0 || region.x1 < 0 || region.y1 < 0 {
+        return None;
+    }
+    let x = region.x0 as usize;
+    let y = region.y0 as usize;
+    let w = region.width() as usize;
+    let h = region.height() as usize;
+    if w == 0 || h == 0 || x.checked_add(w)? > width || y.checked_add(h)? > height {
+        return None;
+    }
+    let sub_row = w.checked_mul(4)?;
+    if sub_row > row_bytes || sub_row > pitch {
+        return None;
+    }
+    let dst_off = y.checked_mul(row_bytes)?.checked_add(x.checked_mul(4)?)?;
+    let dst_len = (h - 1).checked_mul(row_bytes)?.checked_add(sub_row)?;
+    let src_off = y.checked_mul(pitch)?.checked_add(x.checked_mul(4)?)?;
+    let src_len = (h - 1).checked_mul(pitch)?.checked_add(sub_row)?;
+    Some((
+        dst_off,
+        dst_off.checked_add(dst_len)?,
+        src_off,
+        src_off.checked_add(src_len)?,
+    ))
+}
+
 /// One coherent virgl 3D allocation for blt sources (see `vgpuBltSource`); 0 on
 /// failure.
 unsafe fn blt_coherent_alloc(
@@ -610,6 +739,7 @@ pub(crate) unsafe fn release_source(
     r.vgpuBltFrames = 0;
     r.vgpuFastRun = 0;
     r.vgpuLastBltQpc = 0;
+    reset_dirty_history(r);
     // SAFETY: retires parked handles; all queued devices are live at this point.
     unsafe { retire_pending() };
     for i in 0..VGPU_BLT_SOURCE_RING {
@@ -653,6 +783,8 @@ pub unsafe extern "C" fn vgpuBltSource(
     src: *mut tr::TRITON_RESOURCE,
     p_async: *mut winapi::BOOL,
     allow_pipeline: winapi::BOOL,
+    rects: *const crate::fb::Rect,
+    nrects: u32,
 ) -> tr::D3DKMT_HANDLE {
     if !p_async.is_null() {
         // SAFETY: p_async is a caller-provided out-pointer checked non-null.
@@ -776,6 +908,34 @@ pub unsafe extern "C" fn vgpuBltSource(
         src.vgpuCoherentH = d.Height;
     }
 
+    let Some(full_region) = crate::fb::PresentRegion::full(d.Width, d.Height) else {
+        return 0;
+    };
+    let stg_slot = (src.vgpuStagingNext as usize) % VGPU_BLT_STAGING_RING;
+    let dirty_enabled = crate::config::config().blt_dirty_rects;
+    let mut copy_region = full_region;
+    if dirty_enabled {
+        if src.vgpuDirtyValid == 0
+            || src.vgpuDirtyW != d.Width
+            || src.vgpuDirtyH != d.Height
+        {
+            reset_dirty_history(src);
+            src.vgpuDirtyValid = 1;
+            src.vgpuDirtyW = d.Width;
+            src.vgpuDirtyH = d.Height;
+        }
+        let current_box = dirty_box_from_rects(rects, nrects, d.Width, d.Height)
+            .unwrap_or(full_region);
+        let next = (src.vgpuDirtyNext as usize) % BLT_DIRTY_AGE;
+        let union = union_dirty_history(&src.vgpuDirtyBox, next, current_box);
+        // A slot never written since allocation/resize cannot be updated
+        // partially: the rest of it would hold stale/foreign pixels.
+        let slot_primed = src.vgpuStageBoxValid.get(stg_slot).copied().unwrap_or(0) != 0;
+        copy_region = cap_dirty_region(union, full_region, slot_primed);
+        store_box(&mut src.vgpuDirtyBox, next, current_box);
+        src.vgpuDirtyNext = ((next + 1) % BLT_DIRTY_AGE) as u32;
+    }
+
     let mut bt = [0i64; 5];
     // SAFETY: QueryPerformanceCounter writes through a valid stack pointer.
     unsafe { winapi::QueryPerformanceCounter(&mut bt[0]) };
@@ -809,21 +969,33 @@ pub unsafe extern "C" fn vgpuBltSource(
         depth
     };
     let blt_frames = src.vgpuBltFrames;
-    let stg_slot = (src.vgpuStagingNext as usize) % VGPU_BLT_STAGING_RING;
     let cur = src
         .pVgpuStagingRing
         .get(stg_slot)
         .copied()
         .unwrap_or(core::ptr::null_mut());
     let pipelined = blt_pipelined(eff_depth, blt_frames, new_fast, hysteresis);
-    let readback = if pipelined {
+    let readback_slot = if pipelined {
         let offset = (eff_depth as usize) % VGPU_BLT_STAGING_RING;
-        src.pVgpuStagingRing
-            .get((stg_slot + VGPU_BLT_STAGING_RING - offset) % VGPU_BLT_STAGING_RING)
-            .copied()
-            .unwrap_or(cur)
+        (stg_slot + VGPU_BLT_STAGING_RING - offset) % VGPU_BLT_STAGING_RING
     } else {
-        cur
+        stg_slot
+    };
+    let readback = src
+        .pVgpuStagingRing
+        .get(readback_slot)
+        .copied()
+        .unwrap_or(cur);
+    let readback_region = if dirty_enabled {
+        if readback_slot == stg_slot {
+            copy_region
+        } else if src.vgpuStageBoxValid.get(readback_slot).copied().unwrap_or(0) != 0 {
+            box_at(&src.vgpuStageBox, readback_slot).unwrap_or(full_region)
+        } else {
+            full_region
+        }
+    } else {
+        full_region
     };
     let ctx = p_ctx1;
     // Serialize only the context calls (copy + early flush) with the async
@@ -834,20 +1006,39 @@ pub unsafe extern "C" fn vgpuBltSource(
         // SAFETY: ctx is the live ID3D11DeviceContext1; read vtable slot.
         let copy_sub = unsafe { (*(*ctx).lpVtbl).CopySubresourceRegion };
         if let Some(copy) = copy_sub {
+            let full_copy = copy_region == full_region;
+            let dst_x = copy_region.x0 as u32;
+            let dst_y = copy_region.y0 as u32;
+            let src_box = if full_copy {
+                None
+            } else {
+                Some(copy_region.to_box())
+            };
+            let box_ptr = match src_box.as_ref() {
+                Some(b) => b as *const tr::D3D11_BOX,
+                None => core::ptr::null(),
+            };
             // SAFETY: copy is the context's CopySubresourceRegion, both resources
-            // are live and a null box means the whole subresource.
+            // are live; box_ptr is null (full copy) or points to the valid stack
+            // box for a sub-rect copy.
             unsafe {
                 copy(
                     ctx,
                     cur as *mut tr::ID3D11Resource,
                     0,
-                    0,
-                    0,
+                    dst_x,
+                    dst_y,
                     0,
                     copy_src,
                     0,
-                    core::ptr::null(),
+                    box_ptr,
                 );
+            }
+            if dirty_enabled {
+                store_box(&mut src.vgpuStageBox, stg_slot, copy_region);
+                if let Some(v) = src.vgpuStageBoxValid.get_mut(stg_slot) {
+                    *v = 1;
+                }
             }
         }
         // P1: submit the batch now so the GPU executes the copy while this
@@ -925,15 +1116,15 @@ pub unsafe extern "C" fn vgpuBltSource(
     }
     if succeeded(hr) && !dst_ptr.is_null() {
         if crate::tearcheck::tearcheck_enabled() {
-            if let Some(src_bytes) = mapped.as_bytes() {
-                // SAFETY: src_bytes is the mapped readback frame; tearcheck
-                // only reads inside the width*height box with this pitch.
+            if let Some(px) = mapped.pixel_ptr(readback_region.x0 as u32, readback_region.y0 as u32) {
+                // SAFETY: px is the top-left of the readback box in the mapped
+                // buffer; tearcheck reads only that box with the mapped pitch.
                 unsafe {
                     crate::tearcheck::tearcheck(
-                        src_bytes.as_ptr(),
+                        px,
                         mapped.row_pitch(),
-                        d.Width as i32,
-                        d.Height as i32,
+                        readback_region.width() as i32,
+                        readback_region.height() as i32,
                         d.Format,
                     );
                 }
@@ -955,38 +1146,49 @@ pub unsafe extern "C" fn vgpuBltSource(
                 let dst_bytes = unsafe {
                     core::slice::from_raw_parts_mut(dst_ptr as *mut u8, total)
                 };
-                if swizzle {
-                    if two_pass {
-                        // Fused one-pass streaming copy + swizzle on
-                        // write-combined sources (falls back to copy then
-                        // in-place swizzle when the CPU lacks SSE4.1/AVX2).
-                        crate::simd::copy_swizzle_rows(
-                            dst_bytes,
-                            row_bytes,
-                            src_bytes,
-                            pitch,
-                            row_bytes,
-                            height,
-                        );
-                    } else {
-                        crate::simd::swizzle_rows(
-                            dst_bytes,
-                            row_bytes,
-                            src_bytes,
-                            pitch,
-                            row_bytes,
-                            height,
-                        );
+                if let Some((dst_off, dst_end, src_off, src_end)) =
+                    subrect_span(row_bytes, pitch, d.Width as usize, height, readback_region)
+                {
+                    let sub_row_bytes = readback_region.width() as usize * 4;
+                    let rows = readback_region.height() as usize;
+                    if let (Some(dst_sub), Some(src_sub)) = (
+                        dst_bytes.get_mut(dst_off..dst_end),
+                        src_bytes.get(src_off..src_end),
+                    ) {
+                        if swizzle {
+                            if two_pass {
+                                // Fused one-pass streaming copy + swizzle on
+                                // write-combined sources (falls back to copy then
+                                // in-place swizzle when the CPU lacks SSE4.1/AVX2).
+                                crate::simd::copy_swizzle_rows(
+                                    dst_sub,
+                                    row_bytes,
+                                    src_sub,
+                                    pitch,
+                                    sub_row_bytes,
+                                    rows,
+                                );
+                            } else {
+                                crate::simd::swizzle_rows(
+                                    dst_sub,
+                                    row_bytes,
+                                    src_sub,
+                                    pitch,
+                                    sub_row_bytes,
+                                    rows,
+                                );
+                            }
+                        } else {
+                            crate::simd::copy_rows(
+                                dst_sub,
+                                row_bytes,
+                                src_sub,
+                                pitch,
+                                sub_row_bytes,
+                                rows,
+                            );
+                        }
                     }
-                } else {
-                    crate::simd::copy_rows(
-                        dst_bytes,
-                        row_bytes,
-                        src_bytes,
-                        pitch,
-                        row_bytes,
-                        height,
-                    );
                 }
             }
         }
@@ -1185,6 +1387,54 @@ mod tests {
         run = next_blt_fast_run(run, 1_600_000, 1_600_000 + 10_000, qpf, true);
         assert!(blt_pipelined(2, 10, run, true));
         assert!(!blt_pipelined(2, 10, next_blt_fast_run(8, 1_000_000, 1_600_000, qpf, false), false));
+    }
+
+    #[test]
+    fn dirty_box_helpers_and_history_union() {
+        let mut storage = [0i32; BLT_DIRTY_AGE * 4];
+        assert!(box_at(&storage, 0).is_none());
+        let a = crate::fb::PresentRegion { x0: 1, y0: 2, x1: 10, y1: 20 };
+        let b = crate::fb::PresentRegion { x0: 5, y0: 0, x1: 8, y1: 30 };
+        let c = crate::fb::PresentRegion { x0: 0, y0: 0, x1: 2, y1: 2 };
+        store_box(&mut storage, 0, a);
+        store_box(&mut storage, 1, b);
+        assert_eq!(box_at(&storage, 0), Some(a));
+        assert_eq!(box_at(&storage, 1), Some(b));
+        assert!(box_at(&storage, 2).is_none());
+        assert!(box_at(&storage, 99).is_none());
+        // next=2: previous two boxes are slots (2+1)%3=0 and (2+2)%3=1.
+        let union = union_dirty_history(&storage, 2, c);
+        assert_eq!(union, crate::fb::PresentRegion { x0: 0, y0: 0, x1: 10, y1: 30 });
+        // next=0: previous boxes are 1 and 2 (slot 2 empty) -> a is the oldest
+        // and is not part of the two-frame age union.
+        let union2 = union_dirty_history(&storage, 0, c);
+        assert_eq!(union2, crate::fb::PresentRegion { x0: 0, y0: 0, x1: 8, y1: 30 });
+    }
+
+    #[test]
+    fn dirty_region_fallback_threshold_and_unprimed_slot() {
+        let full = crate::fb::PresentRegion { x0: 0, y0: 0, x1: 100, y1: 100 };
+        let sixty = crate::fb::PresentRegion { x0: 0, y0: 0, x1: 60, y1: 100 };
+        let over = crate::fb::PresentRegion { x0: 0, y0: 0, x1: 61, y1: 100 };
+        // A staging slot not yet written since allocation/resize always gets
+        // the full frame, even for a small dirty box.
+        assert_eq!(cap_dirty_region(sixty, full, false), full);
+        assert_eq!(cap_dirty_region(over, full, false), full);
+        // Exactly 60 % is still partial; over 60 % falls back to full.
+        assert_eq!(cap_dirty_region(sixty, full, true), sixty);
+        assert_eq!(cap_dirty_region(over, full, true), full);
+    }
+
+    #[test]
+    fn subrect_span_clips_geometry() {
+        let full = crate::fb::PresentRegion { x0: 0, y0: 0, x1: 10, y1: 6 };
+        assert_eq!(subrect_span(40, 48, 10, 6, full), Some((0, 240, 0, 280)));
+        let sub = crate::fb::PresentRegion { x0: 2, y0: 1, x1: 5, y1: 4 };
+        // row_bytes=40, pitch=48: dst (48, end 48+2*40+12=140), src (56, end 56+2*48+12=164)
+        assert_eq!(subrect_span(40, 48, 10, 6, sub), Some((48, 140, 56, 164)));
+        assert!(subrect_span(40, 48, 10, 6, crate::fb::PresentRegion { x0: 8, y0: 0, x1: 11, y1: 1 }).is_none());
+        assert!(subrect_span(40, 48, 10, 6, crate::fb::PresentRegion { x0: 0, y0: 5, x1: 2, y1: 7 }).is_none());
+        assert!(subrect_span(40, 48, 10, 6, crate::fb::PresentRegion { x0: -1, y0: 0, x1: 2, y1: 2 }).is_none());
     }
 
     #[test]

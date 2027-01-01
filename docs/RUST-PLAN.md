@@ -811,3 +811,55 @@ release INF/docs commit). Summary:
 - Remaining: Phase C (#6/#7 dirty rects), Phase D (#10 target-cpu, #9,
   #11, #8); P5 true-flip, 48 h soak (skipped), push/archive (not done;
   `main` `52bbf7f` untouched, `upstream/` untouched).
+
+## Stage 11 (follow-on) — Phase C dirty-rect coalescing + partial blits shipped as `1.0.26361.9129`
+
+Phase C (#6/#7) of `rust-perf-options.md` is implemented and shipped as
+`1.0.26361.9129` on branch `vgpu3d.rs` (code commit `1245f97`, release
+INF/docs commit), with both knobs default OFF:
+
+- #6: `TRITON_RESOURCE` dirty/stage box history (`VGPU_BLT_DIRTY_AGE=3`,
+  ABI regenerated, size 360), `tritonDxgiPresent1` passes
+  `pDirtyRects`/`DirtyRects` to `vgpuBltSource` (plain `Present` NULL/0),
+  `blt.rs` built a 3-frame union partial copy (`D3D11_BOX`
+  `CopySubresourceRegion` + sub-rect `copy_rows`/`swizzle_rows`), full
+  fallback on no rects, unprimed staging slot, >60 % area, or resize.
+  Knobs `BltDirtyRects` / `VGPU_BLT_DIRTY_RECTS` (default 0), logged at
+  load (`vgpu: blt dirty rects off (full frame)`).
+- #7: `fb_async_present` tail coalescing: contained tail dropped as before;
+  with knob on, non-contained tail merged by bounding-box union and slot
+  reused (`TailMerge`/`merge_queued_tail`); off preserves the `CV_DONE`
+  wait. Knobs `FbDirtyUnion` / `VGPU_FB_DIRTY_UNION` (default 0), logged at
+  load (`vgpu: fb dirty union off`).
+- A/B/decision: guest `phasec_ab.json` (`results/20261231_step_9129_ab3`)
+  is neutral (62.8 vs 62.19 FPS, sleep-capped; blt copy 323.7 vs 339.1 µs).
+  DDI tracing showed `tritonDxgiPresent1` receives `DirtyRects=0`/
+  `pDirtyRects=NULL` on every app Present1 with dirty rects (windowed
+  flip-sequential, flip-discard, composition, fullscreen); on this
+  Win11/DXVK stack the DXGI runtime consumes app dirty rects and does not
+  forward them to the UMD. fb path not reached by probe. Therefore both
+  knobs stay default-off, full-frame path unchanged, code verified by 4
+  new host tests (umd 67/67); no end-to-end win claimed.
+- Tests/build: abi 3, umd 67, xtask 6; clippy windows-gnu clean; CI clean;
+  unsafe budget 54 files 440 blocks / 376 unsafe fns / 3 impls (was
+  439/376/3; blt +1; generated ABI 2415/2459); `check_patches.sh` ok
+  (m1 regenerated, p4-wsi unchanged). UMD `out/umd3d-9129/vgpu_d3d11.dll`
+  621,568 B md5 `428917736081DE73255C0164E6FA33CF`, 45 exports; Venus
+  `0310ABA6…`, KMD `151117E9…`, DXVK unchanged; INF
+  `DriverVer=12/31/2026,1.0.26361.9129`; `pkg_9129` = `pkg_9128` +
+  UMD/INF, signed, installed as `oem33.inf`; `pkg_9128` (`oem32.inf`)
+  rollback; `tests/common.py` pins 9129 + md5.
+- Gates: `results/20261231_step_9129_full1` (wall 1164.8 s,
+  `--with-lowmem`) all 8 PASS — R5 reset refused once guard=2 then clean
+  boot 21:08:03 guard=0; R1/R2/R3/R4/R6 clean; P1 dwm 125.945/126.021,
+  flip 1272.948/1497.632, fence p50 21/24 µs; P2 supported torn 0 /
+  corrupt 0 (cap 333, legacy blt 27/76 known-expected). RDP multi-res
+  100.0 % non-black ×3 (means 220.07/224.84/229.40), ODS 498 lines 0
+  re-enum / 0 reopen / 18 QRI resolved via Venus handle, `sharetest` PASS.
+  vkcube pm0 884.4 / pm1 860.0 FPS (vs 9128 735.6 / 823.3; host load
+  differed → directional).
+- Rollback: both new knobs 0 (default), prior Phase B knobs unchanged,
+  `Scanout=blob`; `pkg_9128` (`oem32.inf`).
+- Remaining: Phase D (#10 target-cpu, #9, #11, #8); P5 true-flip, 48 h
+  soak (skipped), push/archive (not done; `main` `52bbf7f` untouched,
+  `upstream/` untouched).

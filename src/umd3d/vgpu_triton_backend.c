@@ -1299,7 +1299,7 @@ vgpu_fb_reset(void)
 #ifdef VGPU_RUST_BLT
 extern void vgpuBltRetirePending(void);
 extern void vgpuBltSourceRelease(PTRITON_DEVICE pD, PTRITON_RESOURCE r);
-extern D3DKMT_HANDLE vgpuBltSource(PTRITON_DEVICE pD, PTRITON_RESOURCE src, BOOL *pAsync, BOOL allowPipeline);
+extern D3DKMT_HANDLE vgpuBltSource(PTRITON_DEVICE pD, PTRITON_RESOURCE src, BOOL *pAsync, BOOL allowPipeline, const RECT *rects, UINT nrects);
 #else
 static void vgpuBltRetirePending(void);
 static void vgpu_blt_unlock_slot(PTRITON_DEVICE pD, D3DKMT_HANDLE h);
@@ -1956,8 +1956,10 @@ vgpu_blt_coherent_alloc(PTRITON_DEVICE pD, UINT width, UINT height)
 }
 
 D3DKMT_HANDLE
-vgpuBltSource(PTRITON_DEVICE pD, PTRITON_RESOURCE src, BOOL *pAsync, BOOL allowPipeline)
+vgpuBltSource(PTRITON_DEVICE pD, PTRITON_RESOURCE src, BOOL *pAsync, BOOL allowPipeline, const RECT *rects, UINT nrects)
 {
+   (void)rects;
+   (void)nrects;
    *pAsync = FALSE;
    vgpuBltRetirePending();
    /* the companion holds the resolved / single-subresource copy of the frame */

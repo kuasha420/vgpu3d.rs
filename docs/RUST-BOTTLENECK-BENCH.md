@@ -324,3 +324,42 @@ DWM driven by a GDI/WinForms animator with no D3D app so DWM's own
   vkcube) unaffected.
 - Raw data/scripts: scratch `exp_fbev_anim.py`, `anim.ps1`,
   `blt_hyst_probe.cpp`; results `20261231_step_9128_{ab,fbev_anim,fbev_ods}`.
+
+## Phase C dirty-rect coalescing and partial blts — guest A/B and 9129 decision
+
+Date: 2026-12-31. Guest build under test 9129 (`42891773…`), release UMD;
+A/B on the windowed Present1 probe (`results/20261231_step_9129_ab3/phasec_ab.json`,
+2 trials per mode, `--sleep-ms 8` so the run is sleep-capped at ~62 FPS;
+host load noisy). `dirty_probe.exe` calls `IDXGISwapChain1::Present1` with
+one 96×96 dirty rect in a 1280×720 FLIP_SEQUENTIAL swapchain.
+
+| mode | trials | fps | interval mean / p50 / p99 ms | call mean ms | blt wait µs | blt copy µs | blt gap µs |
+|---|---:|---:|---|---:|---:|---:|---:|
+| `BltDirtyRects` off | 2 | 62.19 | 16.06 / 15.89 / 17.11 | 1.48 | 36.6 | 339.1 | 16000.5 |
+| `BltDirtyRects` on | 2 | 62.80 | 15.90 / 15.91 / 16.49 | 1.23 | 26.0 | 323.7 | 15645.7 |
+
+- No measurable gain: fps is sleep-capped and the 2-trial deltas are
+  within host noise. A C-side trace of `tritonDxgiPresent1` showed the DDI
+  call receives `DirtyRects=0` and `pDirtyRects=NULL` on every present
+  even though the app passed one rect; the blt debug trace showed
+  `nrects=0` and a full 1280×720 copy every frame. Windowed flip-sequential,
+  flip-discard (+tearing), composition and fullscreen variants all gave
+  the same zero rects; the probe loads system `dxgi.dll` plus the
+  DriverStore DXVK/Venus modules. On this Win11/DXVK stack the DXGI runtime
+  consumes app dirty rects itself and does not forward them to the UMD
+  DXGI DDI. The presentable fb-async path (#7) was not reached by the
+  probe (`fb_off`/`fb_on` trials produced no metrics).
+- #6/#7 code is therefore infrastructure behind default-off knobs:
+  `BltDirtyRects` / `VGPU_BLT_DIRTY_RECTS` (3-frame union, 60 % / unprimed
+  / resize full-frame fallback) and `FbDirtyUnion` / `VGPU_FB_DIRTY_UNION`
+  (tail union + slot reuse), verified by 4 new host unit tests and the
+  existing 67-test suite; full-frame path unchanged. Removal of the
+  temporary probe debug logs and regeneration of the m1 patch preceded
+  the release build.
+- Decision: ship 9129 with both knobs **default OFF** and the DDI
+  limitation documented; no end-to-end win claimed. Full qualification
+  results are in `docs/RUST-PARITY-REPORT.md` (Step 9129) and
+  `results/20261231_step_9129_full1`.
+- Raw data/scripts: scratch `phasec_ab.py`, `dirty_probe.cpp`,
+  `pc_quick.py`; results `20261231_step_9129_ab3`, `..._probetest`,
+  `..._quick`.

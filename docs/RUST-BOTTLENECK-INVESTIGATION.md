@@ -277,3 +277,58 @@ INF/docs release commit), shipped as `1.0.26361.9128` (oem32.inf):
   md5 `5ADB8A93EC87D34D64FFB0A43F99E864`, 45 exports; `pkg_9128` signed,
   installed as `oem32.inf`; guest green on 9128, tree clean on
   `vgpu3d.rs`, not pushed.
+
+## Phase C dirty-rect coalescing + partial blits — shipped as 1.0.26361.9129 (default off)
+
+Phase C (#6/#7) of `rust-perf-options.md` is implemented (`1245f97`,
+release INF/docs commit) and shipped as `1.0.26361.9129` (`oem33.inf`),
+with both new knobs **default OFF**:
+
+- **#7 `FbDirtyUnion` / `VGPU_FB_DIRTY_UNION`:** in `fb_async_present`, a
+  full 3-slot ring drops the unstarted tail only when it is contained in
+  the new region; with the knob on, the tail is merged by bounding-box
+  union and its slot reused (`TailMerge`/`merge_queued_tail`) instead of
+  waiting on `CV_DONE`; off preserves the pre-9129 wait path.
+- **#6 `BltDirtyRects` / `VGPU_BLT_DIRTY_RECTS`:** `TRITON_RESOURCE`
+  carries 3 frames of dirty/stage boxes (ABI regenerated, size 360);
+  `tritonDxgiPresent1` passes the DDI's `pDirtyRects`/`DirtyRects` to
+  `vgpuBltSource`; `blt.rs` copies the union of the current box and the
+  previous two, using a `D3D11_BOX` `CopySubresourceRegion` and sub-rect
+  `copy_rows`/`swizzle_rows`, with full-frame fallback when no rects are
+  supplied, the staging slot is unprimed, the union exceeds 60 %, or on
+  resize. Plain `Present` passes `NULL, 0`; the legacy C backend prototype
+  is updated.
+- **Decision (DDI limitation):** the guest A/B
+  (`results/20261231_step_9129_ab3/phasec_ab.json`) is neutral (62.8 vs
+  62.19 FPS, sleep-capped; blt copy 323.7 vs 339.1 µs) because the DDI
+  supplies **no dirty rects**: C-side tracing showed `tritonDxgiPresent1`
+  sees `DirtyRects=0`/`pDirtyRects=NULL` for an app Present1 with one rect
+  across windowed flip-sequential, flip-discard+tearing, composition and
+  fullscreen probes (system `dxgi.dll` + DriverStore DXVK/Venus loaded).
+  The DXGI runtime consumes app dirty rects itself; the UMD cannot see
+  them on this stack. The presentable fb-async path was not reached by
+  the probe. #6/#7 are therefore infrastructure-only here, verified by 4
+  new host unit tests (67 `vgpu3d-umd` total) and kept off; full-frame
+  behaviour is unchanged, so no performance win is attributed to 9129.
+  The A/B table and probe evidence are in
+  `docs/RUST-BOTTLENECK-BENCH.md` (Phase C); qualification numbers in
+  `docs/RUST-PARITY-REPORT.md` (Step 9129).
+- **Verification:** abi 3/3, umd 67/67, xtask 6/6; clippy windows-gnu
+  `--all-targets -D warnings` clean; `SKIP_BUILD=1 build/rust_ci.sh`
+  clean; unsafe budget 54 files **440 blocks / 376 unsafe fns / 3 impls**
+  (was 439/376/3; `blt.rs` +1), generated ABI 2415/2459;
+  `docs/RUST-UNSAFE-AUDIT.md` regenerated; `check_patches.sh` → `patches
+  ok` (m1 regenerated from the cleaned C tree; p4-wsi unchanged).
+  `results/20261231_step_9129_full1` (wall 1164.8 s, `--with-lowmem`): all
+  8 PASS — P1 dwm 125.945/126.021, flip 1272.948/1497.632, fence p50
+  21/24 µs; P2 supported torn 0 / corrupt 0 (cap 333, legacy blt 27/76
+  known-expected); R3 24/24 + 72/72, 0 crashes/restarts/TDR; R4 21/21
+  non-black; R5 reset refused once (guard=2) then clean boot 21:08:03
+  guard=0; R2/R6 clean. RDP multi-res 100.0 % non-black ×3 (means
+  220.07/224.84/229.40), ODS 498 lines 0 re-enum / 0 reopen / 18 QRI via
+  Venus handle, `sharetest` PASS; vkcube pm0 884.4 / pm1 860.0 FPS.
+- **Release:** UMD 621,568 B md5 `428917736081DE73255C0164E6FA33CF`, 45
+  exports; Venus `0310ABA6…`, KMD `151117E9…`, DXVK unchanged;
+  `pkg_9129` = `pkg_9128` + UMD/INF, signed, installed as `oem33.inf`;
+  `pkg_9128` (`oem32.inf`) rollback; guest green on 9129, tree clean on
+  `vgpu3d.rs`, not pushed.

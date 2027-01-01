@@ -38,7 +38,7 @@ vgpu3d-tools/src/cl.rs 0 24 0
 vgpu3d-tools/src/tear.rs 1 2 0
 vgpu3d-tools/src/util.rs 16 3 0
 vgpu3d-tools/src/vk.rs 0 77 0
-vgpu3d-umd/src/blt.rs 72 14 0
+vgpu3d-umd/src/blt.rs 73 14 0
 vgpu3d-umd/src/bridge.rs 27 9 0
 vgpu3d-umd/src/com.rs 24 32 0
 vgpu3d-umd/src/config.rs 1 0 0

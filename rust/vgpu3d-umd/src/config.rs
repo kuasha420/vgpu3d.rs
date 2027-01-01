@@ -20,6 +20,12 @@ pub const STATS_EVERY_DEFAULT: u32 = 600;
 /// Default for `BltNtStore` non-temporal destination stores. Kept off until
 /// A/B on the KVM guest shows a win over ordinary AVX2 stores.
 pub const BLT_NT_STORE_DEFAULT: bool = false;
+/// Default for `BltDirtyRects` dirty-rect partial blts (#6). Kept off until
+/// A/B + visual gates on the KVM guest prove it wins.
+pub const BLT_DIRTY_RECTS_DEFAULT: bool = false;
+/// Default for `FbDirtyUnion` queued-tail dirty-rect coalescing (#7). Kept off
+/// until A/B on the KVM guest proves it wins.
+pub const FB_DIRTY_UNION_DEFAULT: bool = false;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VgpuConfig {
@@ -58,6 +64,16 @@ pub struct VgpuConfig {
     /// out shared back-buffer handles, so Venus falls back to the CPU upload
     /// path (pre-P4 behaviour).
     pub wsi_shared: bool,
+    /// `BltDirtyRects` (REG_DWORD) / `VGPU_BLT_DIRTY_RECTS`: dirty-rect
+    /// partial blts with a 3-frame buffer-age union in `vgpuBltSource`.
+    /// Off = full-frame blts (pre-9129). Falls back to full-frame when the
+    /// present carries no rects, on resize, or when the dirty area exceeds
+    /// 60 % of the frame.
+    pub blt_dirty_rects: bool,
+    /// `FbDirtyUnion` (REG_DWORD) / `VGPU_FB_DIRTY_UNION`: coalesce the
+    /// unstarted tail job in `fb_async_present` with the new dirty rect's
+    /// union bounding box instead of waiting for a free ring slot.
+    pub fb_dirty_union: bool,
 }
 
 impl VgpuConfig {
@@ -77,6 +93,8 @@ impl VgpuConfig {
             tear_check: false,
             stats_every: STATS_EVERY_DEFAULT,
             wsi_shared: true,
+            blt_dirty_rects: BLT_DIRTY_RECTS_DEFAULT,
+            fb_dirty_union: FB_DIRTY_UNION_DEFAULT,
         }
     }
 
@@ -117,6 +135,8 @@ impl VgpuConfig {
         tear_check: bool,
         stats_every_raw: Option<i32>,
         wsi_shared: bool,
+        blt_dirty_rects: bool,
+        fb_dirty_union: bool,
     ) -> Self {
         Self {
             scanout_blob,
@@ -132,6 +152,8 @@ impl VgpuConfig {
             tear_check,
             stats_every: Self::clamp_stats_every(stats_every_raw),
             wsi_shared,
+            blt_dirty_rects,
+            fb_dirty_union,
         }
     }
 }
@@ -187,6 +209,20 @@ fn load() -> VgpuConfig {
             .is_some_and(|&b| b != b'0'),
         None => os::reg_dword(c"WsiShared", 1) != 0,
     };
+    let blt_dirty_rects = match os::getenv_a::<16>(c"VGPU_BLT_DIRTY_RECTS") {
+        Some(s) => s
+            .as_bytes()
+            .first()
+            .is_some_and(|&b| b != b'0'),
+        None => os::reg_dword(c"BltDirtyRects", u32::from(BLT_DIRTY_RECTS_DEFAULT)) != 0,
+    };
+    let fb_dirty_union = match os::getenv_a::<16>(c"VGPU_FB_DIRTY_UNION") {
+        Some(s) => s
+            .as_bytes()
+            .first()
+            .is_some_and(|&b| b != b'0'),
+        None => os::reg_dword(c"FbDirtyUnion", u32::from(FB_DIRTY_UNION_DEFAULT)) != 0,
+    };
 
     let cfg = VgpuConfig::from_raw(
         scanout_blob,
@@ -202,6 +238,8 @@ fn load() -> VgpuConfig {
         tear_check,
         stats_every_raw,
         wsi_shared,
+        blt_dirty_rects,
+        fb_dirty_union,
     );
 
     tr_log!(
@@ -238,6 +276,14 @@ fn load() -> VgpuConfig {
     tr_log!(
         "vgpu: WSI shared back buffers {}",
         if cfg.wsi_shared { "on" } else { "off (CPU upload path)" }
+    );
+    tr_log!(
+        "vgpu: blt dirty rects {}",
+        if cfg.blt_dirty_rects { "on" } else { "off (full frame)" }
+    );
+    tr_log!(
+        "vgpu: fb dirty union {}",
+        if cfg.fb_dirty_union { "on" } else { "off" }
     );
     cfg
 }
@@ -288,6 +334,8 @@ mod tests {
             true,
             Some(1),
             false,
+            true,
+            false,
         );
         assert_eq!(c.blt_pipeline, 2);
         assert_eq!(c.stats_every, 600);
@@ -303,6 +351,8 @@ mod tests {
         );
         assert_eq!(c.linear_backbuffer, Some(true));
         assert!(!c.wsi_shared);
+        assert!(c.blt_dirty_rects);
+        assert!(!c.fb_dirty_union);
         let d = VgpuConfig::from_raw(
             false,
             2,
@@ -317,6 +367,8 @@ mod tests {
             false,
             None,
             true,
+            BLT_DIRTY_RECTS_DEFAULT,
+            FB_DIRTY_UNION_DEFAULT,
         );
         assert_eq!(d, VgpuConfig::defaults());
     }
@@ -337,6 +389,8 @@ mod tests {
         assert!(!d.tear_check);
         assert_eq!(d.stats_every, 600);
         assert!(d.wsi_shared);
+        assert_eq!(d.blt_dirty_rects, BLT_DIRTY_RECTS_DEFAULT);
+        assert_eq!(d.fb_dirty_union, FB_DIRTY_UNION_DEFAULT);
     }
 
     #[test]

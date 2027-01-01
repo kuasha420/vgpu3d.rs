@@ -74,7 +74,7 @@ enabling an i686 build later needs no code change. Revisit only if the C
 | `vgpu3d-tools/src/tear.rs` | 1 | 2 | 0 |
 | `vgpu3d-tools/src/util.rs` | 16 | 3 | 0 |
 | `vgpu3d-tools/src/vk.rs` | 0 | 77 | 0 |
-| `vgpu3d-umd/src/blt.rs` | 72 | 14 | 0 |
+| `vgpu3d-umd/src/blt.rs` | 73 | 14 | 0 |
 | `vgpu3d-umd/src/bridge.rs` | 27 | 9 | 0 |
 | `vgpu3d-umd/src/com.rs` | 24 | 32 | 0 |
 | `vgpu3d-umd/src/config.rs` | 1 | 0 | 0 |
@@ -363,58 +363,59 @@ Generated bindings (excluded): `vgpu3d-abi/src/triton.rs` (645 blocks/1737 unsaf
 | 352 | `let (f, h_rt) = unsafe {` | p_d is non-null and the caller guarantees a live TRITON_DEVICE. |
 | 363 | `unsafe { f(h_rt, &unlock) };` | f is pfnUnlockCb and unlock is a valid single-allocation request. |
 | 371 | `let raw = unsafe { lock_allocation(p_d, h) };` | p_d is the caller's live device and h is its allocation handle. |
-| 484 | `let mut axe: wh::VIOGPU_CREATE_ALLOCATION_EXCHANGE_EX = unsafe { zeroed() };` | zero-initialises this POD C struct/stack buffer. |
-| 506 | `let (alloc_cb, h_rt) = unsafe {` | p_d is the caller's live device. |
-| 516 | `let mut ai: tr::D3DDDI_ALLOCATIONINFO2 = unsafe { zeroed() };` | zero-initialises this POD C struct/stack buffer. |
-| 520 | `let mut cb: tr::D3DDDICB_ALLOCATE = unsafe { zeroed() };` | zero-initialises this POD C struct/stack buffer. |
-| 526 | `let hr = unsafe { alloc_cb(h_rt, &mut cb) };` | alloc_cb is pfnAllocateCb, cb is a valid allocation request and |
-| 541 | `unsafe { tritonKmRequestResidency(&mut (*p_d).Km, ai.hAllocation) };` | tritonKmRequestResidency is the Triton paging helper and p_d's |
-| 546 | `let (map_cb, h_rt, h_paging) = unsafe {` | p_d is the caller's live device; read the map callback, RT |
-| 555 | `let mut mv: tr::D3DDDI_MAPGPUVIRTUALADDRESS = unsafe { zeroed() };` | zero-initialises this POD C struct/stack buffer. |
-| 559 | `unsafe {` | Fills POD fields in the local mmap request from the validated allocation. |
-| 568 | `let mhr = unsafe { map_cb(h_rt, &mut mv) };` | map_cb is pfnMapGpuVirtualAddressCb and mv is a valid mmap |
-| 571 | `unsafe { tritonKmWaitPaging(&mut (*p_d).Km, mhr, mv.PagingFenceValue) };` | tritonKmWaitPaging is the Triton paging helper and p_d's KM |
-| 606 | `let _ = unsafe { ComPtr::<crate::com::D3d11Texture2D>::from_raw(tex as *mut c_void) };` | tex is a live COM texture reference handed to ComPtr. |
-| 614 | `unsafe { retire_pending() };` | retires parked handles; all queued devices are live at this point. |
-| 628 | `unsafe { unlock_slot(p_d, h) };` | p_d is the caller's live device and h is its coherent |
-| 631 | `unsafe { dealloc_deferred(p_d, h) };` | p_d is the caller's live device and h is its coherent handle. |
-| 644 | `let r = unsafe { &mut *r };` | r is non-null and the caller owns a live TRITON_RESOURCE. |
-| 647 | `unsafe { release_source(p_d, r) };` | p_d is the caller's live device and r is the resource's |
-| 659 | `unsafe { *p_async = 0 };` | p_async is a caller-provided out-pointer checked non-null. |
-| 662 | `unsafe { retire_pending() };` | retires parked handles; all queued devices are live at this point. |
-| 667 | `let src = unsafe { &mut *src };` | src is non-null and the caller owns a live TRITON_RESOURCE. |
-| 676 | `let (p_dev1, p_ctx1, has_cbs) = unsafe {` | p_d is non-null and the caller owns a live TRITON_DEVICE; read |
-| 692 | `let mut d: tr::D3D11_TEXTURE2D_DESC = unsafe { zeroed() };` | zero-initialises this POD C struct/stack buffer. |
-| 695 | `if let Ok(tex) = unsafe { crate::com::texture2d_from_resource(copy_src) } {` | copy_src is the resource's live pResource pointer (checked |
-| 717 | `unsafe { release_source(p_d, src) };` | p_d is the live device and src is the borrowed resource. |
-| 720 | `let alloc = unsafe { blt_coherent_alloc(p_d, d.Width, d.Height) };` | p_d is the live device; allocates one coherent allocation. |
-| 723 | `unsafe { release_source(p_d, src) };` | p_d is the live device and src is the borrowed resource. |
-| 729 | `unsafe { release_source(p_d, src) };` | p_d is the live device and src is the borrowed resource. |
-| 735 | `let va = unsafe { lock_slot(p_d, alloc) };` | p_d is the live device and alloc is its new coherent |
-| 738 | `unsafe { release_source(p_d, src) };` | p_d is the live device and src is the borrowed resource. |
-| 744 | `unsafe { release_source(p_d, src) };` | p_d is the live device and src is the borrowed resource. |
-| 759 | `match unsafe { crate::com::create_texture2d(p_dev1, &sd) } {` | p_dev1 is p_d's live ID3D11Device1 and sd is a valid |
-| 763 | `unsafe { release_source(p_d, src) };` | p_d is the live device and src is the borrowed resource. |
-| 770 | `unsafe { release_source(p_d, src) };` | p_d is the live device and src is the borrowed resource. |
-| 781 | `unsafe { winapi::QueryPerformanceCounter(&mut bt[0]) };` | QueryPerformanceCounter writes through a valid stack pointer. |
-| 835 | `let copy_sub = unsafe { (*(*ctx).lpVtbl).CopySubresourceRegion };` | ctx is the live ID3D11DeviceContext1; read vtable slot. |
-| 839 | `unsafe {` | copy is the context's CopySubresourceRegion, both resources |
-| 858 | `let flush = unsafe { (*(*ctx).lpVtbl).Flush };` | ctx is the live device context; read vtable slot. |
-| 861 | `unsafe { flush(ctx) };` | flush is the context's Flush and ctx is live. |
-| 871 | `let mapped = match unsafe {` | ctx is the live ID3D11DeviceContext1, readback is the live |
-| 883 | `unsafe { winapi::QueryPerformanceCounter(&mut bt[1]) };` | QueryPerformanceCounter writes through a valid stack pointer. |
-| 903 | `let (lock_hr, slot_lock) = unsafe { LockedSlot::acquire(p_d, coherent) };` | p_d is the live device that allocated the coherent handle. |
-| 913 | `unsafe { winapi::QueryPerformanceCounter(&mut bt[2]) };` | QueryPerformanceCounter writes through a valid stack pointer. |
-| 931 | `unsafe {` | src_bytes is the mapped readback frame; tearcheck |
-| 955 | `let dst_bytes = unsafe {` | dst_ptr is the coherent slot mapping (persistent or |
-| 1010 | `unsafe { winapi::QueryPerformanceCounter(&mut bt[3]) };` | QueryPerformanceCounter writes through a valid stack pointer. |
-| 1025 | `unsafe { winapi::QueryPerformanceCounter(&mut bt[4]) };` | QueryPerformanceCounter writes through a valid stack pointer. |
-| 1027 | `unsafe { crate::stats::vgpu_blt_stats(d.Width, d.Height, bt.as_ptr()) };` | bt is a valid 5-element QPC timestamp array. |
-| 1042 | `let req = unsafe { &*req };` | the test passes a valid single-allocation unlock request. |
-| 1046 | `assert_eq!(unsafe { *req.phAllocations }, 7);` | phAllocations points at the slot's handle when built by |
-| 1075 | `let (hr, slot) = unsafe { LockedSlot::acquire(core::ptr::null_mut(), 5) };` | null device is rejected before any dereference. |
-| 1092 | `unsafe { retire_pending() };` | no device entries are queued in the test process, so |
-| 1107 | `unsafe { purge_device(core::ptr::dangling_mut::<tr::TRITON_DEVICE>()) };` | purge_device only takes the drain lock for a non-null |
+| 533 | `let slice = unsafe { core::slice::from_raw_parts(rects, nrects as usize) };` | the caller passes nrects RECTs at rects when rects is non-null. |
+| 613 | `let mut axe: wh::VIOGPU_CREATE_ALLOCATION_EXCHANGE_EX = unsafe { zeroed() };` | zero-initialises this POD C struct/stack buffer. |
+| 635 | `let (alloc_cb, h_rt) = unsafe {` | p_d is the caller's live device. |
+| 645 | `let mut ai: tr::D3DDDI_ALLOCATIONINFO2 = unsafe { zeroed() };` | zero-initialises this POD C struct/stack buffer. |
+| 649 | `let mut cb: tr::D3DDDICB_ALLOCATE = unsafe { zeroed() };` | zero-initialises this POD C struct/stack buffer. |
+| 655 | `let hr = unsafe { alloc_cb(h_rt, &mut cb) };` | alloc_cb is pfnAllocateCb, cb is a valid allocation request and |
+| 670 | `unsafe { tritonKmRequestResidency(&mut (*p_d).Km, ai.hAllocation) };` | tritonKmRequestResidency is the Triton paging helper and p_d's |
+| 675 | `let (map_cb, h_rt, h_paging) = unsafe {` | p_d is the caller's live device; read the map callback, RT |
+| 684 | `let mut mv: tr::D3DDDI_MAPGPUVIRTUALADDRESS = unsafe { zeroed() };` | zero-initialises this POD C struct/stack buffer. |
+| 688 | `unsafe {` | Fills POD fields in the local mmap request from the validated allocation. |
+| 697 | `let mhr = unsafe { map_cb(h_rt, &mut mv) };` | map_cb is pfnMapGpuVirtualAddressCb and mv is a valid mmap |
+| 700 | `unsafe { tritonKmWaitPaging(&mut (*p_d).Km, mhr, mv.PagingFenceValue) };` | tritonKmWaitPaging is the Triton paging helper and p_d's KM |
+| 735 | `let _ = unsafe { ComPtr::<crate::com::D3d11Texture2D>::from_raw(tex as *mut c_void) };` | tex is a live COM texture reference handed to ComPtr. |
+| 744 | `unsafe { retire_pending() };` | retires parked handles; all queued devices are live at this point. |
+| 758 | `unsafe { unlock_slot(p_d, h) };` | p_d is the caller's live device and h is its coherent |
+| 761 | `unsafe { dealloc_deferred(p_d, h) };` | p_d is the caller's live device and h is its coherent handle. |
+| 774 | `let r = unsafe { &mut *r };` | r is non-null and the caller owns a live TRITON_RESOURCE. |
+| 777 | `unsafe { release_source(p_d, r) };` | p_d is the caller's live device and r is the resource's |
+| 791 | `unsafe { *p_async = 0 };` | p_async is a caller-provided out-pointer checked non-null. |
+| 794 | `unsafe { retire_pending() };` | retires parked handles; all queued devices are live at this point. |
+| 799 | `let src = unsafe { &mut *src };` | src is non-null and the caller owns a live TRITON_RESOURCE. |
+| 808 | `let (p_dev1, p_ctx1, has_cbs) = unsafe {` | p_d is non-null and the caller owns a live TRITON_DEVICE; read |
+| 824 | `let mut d: tr::D3D11_TEXTURE2D_DESC = unsafe { zeroed() };` | zero-initialises this POD C struct/stack buffer. |
+| 827 | `if let Ok(tex) = unsafe { crate::com::texture2d_from_resource(copy_src) } {` | copy_src is the resource's live pResource pointer (checked |
+| 849 | `unsafe { release_source(p_d, src) };` | p_d is the live device and src is the borrowed resource. |
+| 852 | `let alloc = unsafe { blt_coherent_alloc(p_d, d.Width, d.Height) };` | p_d is the live device; allocates one coherent allocation. |
+| 855 | `unsafe { release_source(p_d, src) };` | p_d is the live device and src is the borrowed resource. |
+| 861 | `unsafe { release_source(p_d, src) };` | p_d is the live device and src is the borrowed resource. |
+| 867 | `let va = unsafe { lock_slot(p_d, alloc) };` | p_d is the live device and alloc is its new coherent |
+| 870 | `unsafe { release_source(p_d, src) };` | p_d is the live device and src is the borrowed resource. |
+| 876 | `unsafe { release_source(p_d, src) };` | p_d is the live device and src is the borrowed resource. |
+| 891 | `match unsafe { crate::com::create_texture2d(p_dev1, &sd) } {` | p_dev1 is p_d's live ID3D11Device1 and sd is a valid |
+| 895 | `unsafe { release_source(p_d, src) };` | p_d is the live device and src is the borrowed resource. |
+| 902 | `unsafe { release_source(p_d, src) };` | p_d is the live device and src is the borrowed resource. |
+| 941 | `unsafe { winapi::QueryPerformanceCounter(&mut bt[0]) };` | QueryPerformanceCounter writes through a valid stack pointer. |
+| 1007 | `let copy_sub = unsafe { (*(*ctx).lpVtbl).CopySubresourceRegion };` | ctx is the live ID3D11DeviceContext1; read vtable slot. |
+| 1024 | `unsafe {` | copy is the context's CopySubresourceRegion, both resources |
+| 1049 | `let flush = unsafe { (*(*ctx).lpVtbl).Flush };` | ctx is the live device context; read vtable slot. |
+| 1052 | `unsafe { flush(ctx) };` | flush is the context's Flush and ctx is live. |
+| 1062 | `let mapped = match unsafe {` | ctx is the live ID3D11DeviceContext1, readback is the live |
+| 1074 | `unsafe { winapi::QueryPerformanceCounter(&mut bt[1]) };` | QueryPerformanceCounter writes through a valid stack pointer. |
+| 1094 | `let (lock_hr, slot_lock) = unsafe { LockedSlot::acquire(p_d, coherent) };` | p_d is the live device that allocated the coherent handle. |
+| 1104 | `unsafe { winapi::QueryPerformanceCounter(&mut bt[2]) };` | QueryPerformanceCounter writes through a valid stack pointer. |
+| 1122 | `unsafe {` | px is the top-left of the readback box in the mapped |
+| 1146 | `let dst_bytes = unsafe {` | dst_ptr is the coherent slot mapping (persistent or |
+| 1212 | `unsafe { winapi::QueryPerformanceCounter(&mut bt[3]) };` | QueryPerformanceCounter writes through a valid stack pointer. |
+| 1227 | `unsafe { winapi::QueryPerformanceCounter(&mut bt[4]) };` | QueryPerformanceCounter writes through a valid stack pointer. |
+| 1229 | `unsafe { crate::stats::vgpu_blt_stats(d.Width, d.Height, bt.as_ptr()) };` | bt is a valid 5-element QPC timestamp array. |
+| 1244 | `let req = unsafe { &*req };` | the test passes a valid single-allocation unlock request. |
+| 1248 | `assert_eq!(unsafe { *req.phAllocations }, 7);` | phAllocations points at the slot's handle when built by |
+| 1277 | `let (hr, slot) = unsafe { LockedSlot::acquire(core::ptr::null_mut(), 5) };` | null device is rejected before any dereference. |
+| 1294 | `unsafe { retire_pending() };` | no device entries are queued in the test process, so |
+| 1309 | `unsafe { purge_device(core::ptr::dangling_mut::<tr::TRITON_DEVICE>()) };` | purge_device only takes the drain lock for a non-null |
 
 ### `vgpu3d-umd/src/bridge.rs`
 
@@ -481,7 +482,7 @@ Generated bindings (excluded): `vgpu3d-abi/src/triton.rs` (645 blocks/1737 unsaf
 
 | Line | Code | SAFETY invariant |
 |---:|---|---|
-| 158 | `unsafe { winapi::GetSystemMetrics(winapi::SM_REMOTESESSION) != 0 }` | GetSystemMetrics takes an index constant and has no |
+| 180 | `unsafe { winapi::GetSystemMetrics(winapi::SM_REMOTESESSION) != 0 }` | GetSystemMetrics takes an index constant and has no |
 
 ### `vgpu3d-umd/src/device.rs`
 
@@ -527,81 +528,81 @@ Generated bindings (excluded): `vgpu3d-abi/src/triton.rs` (645 blocks/1737 unsaf
 
 | Line | Code | SAFETY invariant |
 |---:|---|---|
-| 129 | `let mut b: tr::D3D11_BOX = unsafe { zeroed() };` | zero-initialises this POD C struct/stack buffer. |
-| 335 | `let f = unsafe { (*(*fence).lpVtbl).GetCompletedValue };` | fence is a live COM fence; read its GetCompletedValue slot. |
-| 338 | `Some(f) => unsafe { f(fence) },` | f is the fence's GetCompletedValue and fence is live. |
-| 351 | `let f = unsafe { (*(*fence).lpVtbl).SetEventOnCompletion };` | fence is a live COM fence; read its SetEventOnCompletion slot. |
-| 354 | `Some(f) => unsafe { f(fence, value, event) },` | f is the fence's SetEventOnCompletion and fence/event are live. |
-| 365 | `let f = unsafe { (*(*ctx).lpVtbl).Map };` | ctx is a live ID3D11DeviceContext1; read its Map vtable slot. |
-| 368 | `Some(f) => unsafe { f(ctx, res, 0, winapi::D3D11_MAP_READ, 0, m) },` | f is the context's Map and res/m are valid for the read map. |
-| 375 | `let f = unsafe { (*(*ctx).lpVtbl).Unmap };` | ctx is a live context; read its Unmap vtable slot. |
-| 378 | `unsafe { f(ctx, res, 0) };` | f is the context's Unmap and res was mapped by the caller. |
-| 384 | `let f = unsafe { (*(*ctx).lpVtbl).Flush };` | ctx is a live context; read its Flush vtable slot. |
-| 387 | `unsafe { f(ctx) };` | f is the context's Flush and ctx is live. |
-| 400 | `let f = unsafe { (*(*ctx).lpVtbl).CopySubresourceRegion };` | ctx is a live context; read its CopySubresourceRegion slot. |
-| 404 | `unsafe { f(ctx, dst, 0, dx, dy, 0, src, 0, box_) };` | f is the context's CopySubresourceRegion, dst/src are live |
-| 410 | `let f = unsafe { (*(*ctx).lpVtbl).Signal };` | ctx is a live ID3D11DeviceContext4; read its Signal slot. |
-| 413 | `unsafe { f(ctx, fence, value) };` | f is the context's Signal and fence is a live fence. |
-| 469 | `let mut m: tr::D3D11_MAPPED_SUBRESOURCE = unsafe { zeroed() };` | zero-initialises this POD C struct/stack buffer. |
-| 475 | `unsafe { ctx_map(ctx, res, &mut m) }` | ctx is a live context, res is a live resource and _ctx |
-| 483 | `unsafe {` | ctx is live and res was mapped successfully above; this |
-| 519 | `Some(unsafe { core::slice::from_raw_parts(self.data, len) })` | `data` is the Map'd pointer for `height` rows of `pitch` |
-| 535 | `Some(unsafe { self.data.add(off) })` | off is within the mapped byte range checked above. |
-| 558 | `unsafe { ctx_unmap(self.ctx, self.res) };` | ctx/res were live and successfully mapped in acquire; _ctx |
-| 567 | `\|\| unsafe { (*p_d).pCtx4.is_null() }` | p_d is the caller's live device; read pCtx4. |
-| 575 | `let dev1 = unsafe { (*p_d).pDev1 };` | p_d is the caller's live device; read pDev1. |
-| 577 | `match unsafe { com::query_interface::<com::D3d11Device5>(dev1 as *mut c_void) } {` | dev1 is a live COM device; QI returns an owning reference. |
-| 584 | `let create_fence = unsafe { dv5.as_vtbl().CreateFence };` | dv5 is a live ID3D11Device5 COM object; read CreateFence. |
-| 588 | `let hr = unsafe {` | cf is the device's CreateFence; raw is a valid |
-| 601 | `fence = unsafe { ComPtr::<com::D3d11Fence>::from_raw(raw) };` | a successful CreateFence wrote one owned ref. |
-| 618 | `let dev = unsafe { (*p_d).pDev1 };` | p_d is the caller's live device; read pDev1. |
-| 621 | `match unsafe { com::create_texture2d(dev, sd) } {` | dev is p_d's live ID3D11Device1 and sd is a valid |
-| 648 | `st.km_ptr = unsafe { &mut (*p_d).Km as *mut tr::TRITON_KM };` | p_d is the caller's live device; take a raw pointer to its KM |
-| 651 | `let raw_thread = unsafe {` | CreateThread takes the fb_worker entry point; all Win32 args |
-| 666 | `unsafe { winapi::SetThreadPriority(raw_thread, winapi::THREAD_PRIORITY_ABOVE_NORMAL) };` | raw_thread is the new worker thread handle; |
-| 668 | `unsafe { ThreadHandle::from_raw(raw_thread) }` | raw_thread is the non-null handle returned by CreateThread. |
-| 756 | `unsafe { winapi::QueryPerformanceCounter(&mut job.queued) };` | QueryPerformanceCounter writes through a valid stack pointer. |
-| 764 | `unsafe {` | p_d is the caller's live device; read its context/fence |
-| 782 | `let src_res = unsafe { (*src).pResource };` | src is the caller's live resource; read its resource pointer. |
-| 786 | `unsafe {` | ctx is the live context and ring_res/src_res are live |
-| 805 | `unsafe { ctx4_signal(p4, fence, job.value) };` | p4/fence are p_d's live context4/fence and job.value is the |
-| 808 | `unsafe { ctx_flush(pctx) };` | pctx is p_d's live device context. |
-| 861 | `unsafe {` | st.dev is checked non-null; when set it is the caller's |
-| 890 | `let deadline = unsafe { winapi::GetTickCount64() } + 2000;` | GetTickCount64 has no pointer preconditions. |
-| 897 | `if unsafe { fence_completed(fence) } >= job.value {` | fence is the state's live COM fence; see fence_completed. |
-| 901 | `let now = unsafe { winapi::GetTickCount64() };` | GetTickCount64 has no pointer preconditions. |
-| 917 | `unsafe { winapi::SwitchToThread() };` | SwitchToThread has no pointer preconditions. |
-| 929 | `let hr = unsafe { fence_set_event(fence, job.value, ev.as_raw()) };` | ev is our auto-reset event handle and fence is live. |
-| 964 | `unsafe { winapi::SwitchToThread() };` | SwitchToThread has no pointer preconditions. |
-| 973 | `unsafe { winapi::QueryPerformanceCounter(&mut ready) };` | QueryPerformanceCounter writes through a valid stack pointer. |
-| 980 | `let mapped = unsafe { MappedTexture::acquire(ctx, ring_res, width, height) }.ok();` | ctx is p_d's live context (read from STATE under lock), |
-| 999 | `unsafe {` | px is the top-left of the job box inside the |
-| 1011 | `let mut esc: wh::VIOGPU_ESCAPE = unsafe { zeroed() };` | zero-initialises this POD C struct/stack buffer. |
-| 1026 | `unsafe { tritonKmEscape(km_ptr, &mut esc) }` | km_ptr is p_d's live KM object (stored by |
-| 1032 | `let need_full = unsafe { esc.__bindgen_anon_1.FbPresent.NeedFull != 0 };` | reads the KMD-written NeedFull response field from the |
-| 1046 | `unsafe { winapi::QueryPerformanceCounter(&mut done) };` | QueryPerformanceCounter writes through a valid stack pointer. |
-| 1085 | `let mut esc: wh::VIOGPU_ESCAPE = unsafe { zeroed() };` | zero-initialises this POD C struct/stack buffer. |
-| 1092 | `unsafe { tritonKmEscape(&(*p_d).Km, &mut esc) };` | p_d is the caller's live device; tritonKmEscape uses its live KM |
-| 1106 | `let (p_res, p_dev1, p_ctx1) = unsafe {` | src and p_d were checked non-null above; read the pointers |
-| 1117 | `let mut d: tr::D3D11_TEXTURE2D_DESC = unsafe { zeroed() };` | zero-initialises this POD C struct/stack buffer. |
-| 1120 | `if let Ok(tex) = unsafe { com::texture2d_from_resource(p_res) } {` | p_res is the live resource pointer read from src (checked |
-| 1147 | `let staging = match unsafe { com::create_texture2d(p_dev1, &sd) } {` | p_dev1 is p_d's live ID3D11Device1 and sd a valid staging desc. |
-| 1170 | `let async_ok = fb_async_enabled() && unsafe { fb_async_setup(p_d, &sd) };` | p_d is the caller's live device and sd a valid staging desc. |
-| 1188 | `let rect_slice = unsafe { core::slice::from_raw_parts(rects, nrects as usize) };` | rects holds nrects caller-provided dirty rects. |
-| 1199 | `&& unsafe { fb_async_present(p_d, src, region) }` | p_d/src are the caller's live device/resource and the box is |
-| 1206 | `unsafe { winapi::QueryPerformanceCounter(&mut t[0]) };` | QueryPerformanceCounter writes through a valid stack pointer. |
-| 1223 | `unsafe {` | ctx is the live device context; staging_res/p_res are live |
-| 1236 | `let mapped = match unsafe { MappedTexture::acquire(ctx, staging_res, d.Width, d.Height) } {` | ctx is the live context, staging_res is the live staging texture |
-| 1244 | `unsafe { winapi::QueryPerformanceCounter(&mut t[1]) };` | QueryPerformanceCounter writes through a valid stack pointer. |
-| 1249 | `unsafe {` | px is the top-left of the dirty box inside the mapped |
-| 1261 | `let mut esc: wh::VIOGPU_ESCAPE = unsafe { zeroed() };` | zero-initialises this POD C struct/stack buffer. |
-| 1275 | `unsafe { tritonKmEscape(&(*p_d).Km, &mut esc) }` | p_d is the caller's live device; tritonKmEscape uses its live |
-| 1281 | `unsafe { winapi::QueryPerformanceCounter(&mut t[2]) };` | QueryPerformanceCounter writes through a valid stack pointer. |
-| 1283 | `let need_full = unsafe { esc.__bindgen_anon_1.FbPresent.NeedFull != 0 };` | reads the KMD-written NeedFull response field from the escape union. |
-| 1286 | `unsafe {` | t is a valid 3-element QPC timestamp array. |
-| 1314 | `unsafe { fb_present_locked(p_d, src, rects, nrects) };` | forwards the caller's live device/resource pointers and dirty rects. |
-| 1325 | `unsafe { crate::blt::purge_device(p_d) };` | p_d is live until DestroyDevice returns; purge retries then drops |
-| 1327 | `unsafe { crate::blt::retire_pending() };` | retires parked handles for other live devices. |
+| 143 | `let mut b: tr::D3D11_BOX = unsafe { zeroed() };` | zero-initialises this POD C struct/stack buffer. |
+| 349 | `let f = unsafe { (*(*fence).lpVtbl).GetCompletedValue };` | fence is a live COM fence; read its GetCompletedValue slot. |
+| 352 | `Some(f) => unsafe { f(fence) },` | f is the fence's GetCompletedValue and fence is live. |
+| 365 | `let f = unsafe { (*(*fence).lpVtbl).SetEventOnCompletion };` | fence is a live COM fence; read its SetEventOnCompletion slot. |
+| 368 | `Some(f) => unsafe { f(fence, value, event) },` | f is the fence's SetEventOnCompletion and fence/event are live. |
+| 379 | `let f = unsafe { (*(*ctx).lpVtbl).Map };` | ctx is a live ID3D11DeviceContext1; read its Map vtable slot. |
+| 382 | `Some(f) => unsafe { f(ctx, res, 0, winapi::D3D11_MAP_READ, 0, m) },` | f is the context's Map and res/m are valid for the read map. |
+| 389 | `let f = unsafe { (*(*ctx).lpVtbl).Unmap };` | ctx is a live context; read its Unmap vtable slot. |
+| 392 | `unsafe { f(ctx, res, 0) };` | f is the context's Unmap and res was mapped by the caller. |
+| 398 | `let f = unsafe { (*(*ctx).lpVtbl).Flush };` | ctx is a live context; read its Flush vtable slot. |
+| 401 | `unsafe { f(ctx) };` | f is the context's Flush and ctx is live. |
+| 414 | `let f = unsafe { (*(*ctx).lpVtbl).CopySubresourceRegion };` | ctx is a live context; read its CopySubresourceRegion slot. |
+| 418 | `unsafe { f(ctx, dst, 0, dx, dy, 0, src, 0, box_) };` | f is the context's CopySubresourceRegion, dst/src are live |
+| 424 | `let f = unsafe { (*(*ctx).lpVtbl).Signal };` | ctx is a live ID3D11DeviceContext4; read its Signal slot. |
+| 427 | `unsafe { f(ctx, fence, value) };` | f is the context's Signal and fence is a live fence. |
+| 483 | `let mut m: tr::D3D11_MAPPED_SUBRESOURCE = unsafe { zeroed() };` | zero-initialises this POD C struct/stack buffer. |
+| 489 | `unsafe { ctx_map(ctx, res, &mut m) }` | ctx is a live context, res is a live resource and _ctx |
+| 497 | `unsafe {` | ctx is live and res was mapped successfully above; this |
+| 533 | `Some(unsafe { core::slice::from_raw_parts(self.data, len) })` | `data` is the Map'd pointer for `height` rows of `pitch` |
+| 549 | `Some(unsafe { self.data.add(off) })` | off is within the mapped byte range checked above. |
+| 572 | `unsafe { ctx_unmap(self.ctx, self.res) };` | ctx/res were live and successfully mapped in acquire; _ctx |
+| 581 | `\|\| unsafe { (*p_d).pCtx4.is_null() }` | p_d is the caller's live device; read pCtx4. |
+| 589 | `let dev1 = unsafe { (*p_d).pDev1 };` | p_d is the caller's live device; read pDev1. |
+| 591 | `match unsafe { com::query_interface::<com::D3d11Device5>(dev1 as *mut c_void) } {` | dev1 is a live COM device; QI returns an owning reference. |
+| 598 | `let create_fence = unsafe { dv5.as_vtbl().CreateFence };` | dv5 is a live ID3D11Device5 COM object; read CreateFence. |
+| 602 | `let hr = unsafe {` | cf is the device's CreateFence; raw is a valid |
+| 615 | `fence = unsafe { ComPtr::<com::D3d11Fence>::from_raw(raw) };` | a successful CreateFence wrote one owned ref. |
+| 632 | `let dev = unsafe { (*p_d).pDev1 };` | p_d is the caller's live device; read pDev1. |
+| 635 | `match unsafe { com::create_texture2d(dev, sd) } {` | dev is p_d's live ID3D11Device1 and sd is a valid |
+| 662 | `st.km_ptr = unsafe { &mut (*p_d).Km as *mut tr::TRITON_KM };` | p_d is the caller's live device; take a raw pointer to its KM |
+| 665 | `let raw_thread = unsafe {` | CreateThread takes the fb_worker entry point; all Win32 args |
+| 680 | `unsafe { winapi::SetThreadPriority(raw_thread, winapi::THREAD_PRIORITY_ABOVE_NORMAL) };` | raw_thread is the new worker thread handle; |
+| 682 | `unsafe { ThreadHandle::from_raw(raw_thread) }` | raw_thread is the non-null handle returned by CreateThread. |
+| 821 | `unsafe { winapi::QueryPerformanceCounter(&mut job.queued) };` | QueryPerformanceCounter writes through a valid stack pointer. |
+| 829 | `unsafe {` | p_d is the caller's live device; read its context/fence |
+| 847 | `let src_res = unsafe { (*src).pResource };` | src is the caller's live resource; read its resource pointer. |
+| 851 | `unsafe {` | ctx is the live context and ring_res/src_res are live |
+| 870 | `unsafe { ctx4_signal(p4, fence, job.value) };` | p4/fence are p_d's live context4/fence and job.value is the |
+| 873 | `unsafe { ctx_flush(pctx) };` | pctx is p_d's live device context. |
+| 926 | `unsafe {` | st.dev is checked non-null; when set it is the caller's |
+| 955 | `let deadline = unsafe { winapi::GetTickCount64() } + 2000;` | GetTickCount64 has no pointer preconditions. |
+| 962 | `if unsafe { fence_completed(fence) } >= job.value {` | fence is the state's live COM fence; see fence_completed. |
+| 966 | `let now = unsafe { winapi::GetTickCount64() };` | GetTickCount64 has no pointer preconditions. |
+| 982 | `unsafe { winapi::SwitchToThread() };` | SwitchToThread has no pointer preconditions. |
+| 994 | `let hr = unsafe { fence_set_event(fence, job.value, ev.as_raw()) };` | ev is our auto-reset event handle and fence is live. |
+| 1029 | `unsafe { winapi::SwitchToThread() };` | SwitchToThread has no pointer preconditions. |
+| 1038 | `unsafe { winapi::QueryPerformanceCounter(&mut ready) };` | QueryPerformanceCounter writes through a valid stack pointer. |
+| 1045 | `let mapped = unsafe { MappedTexture::acquire(ctx, ring_res, width, height) }.ok();` | ctx is p_d's live context (read from STATE under lock), |
+| 1064 | `unsafe {` | px is the top-left of the job box inside the |
+| 1076 | `let mut esc: wh::VIOGPU_ESCAPE = unsafe { zeroed() };` | zero-initialises this POD C struct/stack buffer. |
+| 1091 | `unsafe { tritonKmEscape(km_ptr, &mut esc) }` | km_ptr is p_d's live KM object (stored by |
+| 1097 | `let need_full = unsafe { esc.__bindgen_anon_1.FbPresent.NeedFull != 0 };` | reads the KMD-written NeedFull response field from the |
+| 1111 | `unsafe { winapi::QueryPerformanceCounter(&mut done) };` | QueryPerformanceCounter writes through a valid stack pointer. |
+| 1150 | `let mut esc: wh::VIOGPU_ESCAPE = unsafe { zeroed() };` | zero-initialises this POD C struct/stack buffer. |
+| 1157 | `unsafe { tritonKmEscape(&(*p_d).Km, &mut esc) };` | p_d is the caller's live device; tritonKmEscape uses its live KM |
+| 1171 | `let (p_res, p_dev1, p_ctx1) = unsafe {` | src and p_d were checked non-null above; read the pointers |
+| 1182 | `let mut d: tr::D3D11_TEXTURE2D_DESC = unsafe { zeroed() };` | zero-initialises this POD C struct/stack buffer. |
+| 1185 | `if let Ok(tex) = unsafe { com::texture2d_from_resource(p_res) } {` | p_res is the live resource pointer read from src (checked |
+| 1212 | `let staging = match unsafe { com::create_texture2d(p_dev1, &sd) } {` | p_dev1 is p_d's live ID3D11Device1 and sd a valid staging desc. |
+| 1235 | `let async_ok = fb_async_enabled() && unsafe { fb_async_setup(p_d, &sd) };` | p_d is the caller's live device and sd a valid staging desc. |
+| 1253 | `let rect_slice = unsafe { core::slice::from_raw_parts(rects, nrects as usize) };` | rects holds nrects caller-provided dirty rects. |
+| 1264 | `&& unsafe { fb_async_present(p_d, src, region) }` | p_d/src are the caller's live device/resource and the box is |
+| 1271 | `unsafe { winapi::QueryPerformanceCounter(&mut t[0]) };` | QueryPerformanceCounter writes through a valid stack pointer. |
+| 1288 | `unsafe {` | ctx is the live device context; staging_res/p_res are live |
+| 1301 | `let mapped = match unsafe { MappedTexture::acquire(ctx, staging_res, d.Width, d.Height) } {` | ctx is the live context, staging_res is the live staging texture |
+| 1309 | `unsafe { winapi::QueryPerformanceCounter(&mut t[1]) };` | QueryPerformanceCounter writes through a valid stack pointer. |
+| 1314 | `unsafe {` | px is the top-left of the dirty box inside the mapped |
+| 1326 | `let mut esc: wh::VIOGPU_ESCAPE = unsafe { zeroed() };` | zero-initialises this POD C struct/stack buffer. |
+| 1340 | `unsafe { tritonKmEscape(&(*p_d).Km, &mut esc) }` | p_d is the caller's live device; tritonKmEscape uses its live |
+| 1346 | `unsafe { winapi::QueryPerformanceCounter(&mut t[2]) };` | QueryPerformanceCounter writes through a valid stack pointer. |
+| 1348 | `let need_full = unsafe { esc.__bindgen_anon_1.FbPresent.NeedFull != 0 };` | reads the KMD-written NeedFull response field from the escape union. |
+| 1351 | `unsafe {` | t is a valid 3-element QPC timestamp array. |
+| 1379 | `unsafe { fb_present_locked(p_d, src, rects, nrects) };` | forwards the caller's live device/resource pointers and dirty rects. |
+| 1390 | `unsafe { crate::blt::purge_device(p_d) };` | p_d is live until DestroyDevice returns; purge retries then drops |
+| 1392 | `unsafe { crate::blt::retire_pending() };` | retires parked handles for other live devices. |
 
 ### `vgpu3d-umd/src/kmt.rs`
 
