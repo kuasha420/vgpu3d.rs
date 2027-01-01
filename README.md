@@ -10,7 +10,7 @@ No GPU passthrough, no second card, no vGPU licence. The host keeps its desktop.
 ![Guest: Windows 11 x64](https://img.shields.io/badge/guest-Windows%2011%20x64-0078D6?logo=windows11&logoColor=white)
 ![Host: QEMU/KVM](https://img.shields.io/badge/host-QEMU%2FKVM-FF6600?logo=qemu&logoColor=white)
 ![UMD: Rust](https://img.shields.io/badge/UMD-Rust-dea584?logo=rust&logoColor=white)
-![Release](https://img.shields.io/badge/release-1.0.26361.9130-brightgreen)
+![Release](https://img.shields.io/badge/release-1.0.26361.9133-brightgreen)
 [![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)
 
 </div>
@@ -53,7 +53,7 @@ Test platform: AMD Ryzen 7 9700X with integrated RDNA2 GPU (Mesa RADV / Venus), 
 
 ### Against the upstream baseline (`1.0.26361.9004`)
 
-| Benchmark | API | Upstream `9004` | Current (`1.0.26361.9130` class) | Gain |
+| Benchmark | API | Upstream `9004` | Current (`1.0.26361.9133` class) | Gain |
 |---|---|---:|---:|---:|
 | `win32_dwm_flush` (DWM composition) | Win32 | 32.2 FPS | **125.9 FPS** (125–126) | 3.9× |
 | `d3d11_3d_flip_720p` (flip present) | D3D11 | 29.7 FPS | **~1,400 FPS** (quiet rerun 1,450.7 / 1,423.0) | ~47× |
@@ -81,6 +81,7 @@ Full tables: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 | Phase B — event-driven fence wait (`FbEventWait`) + blt pipeline hysteresis (`BltHysteresis`) | 9128 | blt A/B; injected 70 ms stall; `vkcube`; P1 / P2 | steady blt 630.58 vs 542.77 FPS (**+16 %**), p50 1.503 vs 1.630 ms, p99 3.22 vs 4.965 ms; injected stall fence wait 167 vs 894 µs (**−82 %**); dwm 126.30/126.06, flip 1449.24/1430.02, fence 23.94/26.07 µs, `vkcube` 735.6 / 823.3, torn 0 / corrupt 0 |
 | Phase C — dirty-rect union (`FbDirtyUnion`) + 3-slot buffer-age partial blits (`BltDirtyRects`) | 9129 | A/B + DDI trace; `vkcube`; P1 / P2 | **no end-to-end gain on Win11/DXVK**: `tritonDxgiPresent1` receives `DirtyRects=0`/`pDirtyRects=NULL` for every app `Present1` (DXGI runtime strips app dirty rects before the UMD); code kept, knobs default OFF, full-frame fallback; dwm 125.95/126.02, flip 1272.95/1497.63, fence 21/24 µs, `vkcube` 884.4 / 860.0, torn 0 / corrupt 0 |
 | Phase D — `target-cpu=x86-64-v2`, texture-desc cache, stats/QPC gating; 2-thread copy skipped | 9130 | stock-x86-64 vs v2 A/B; P1 / P2; `vkcube` | flip **1415.88/1405.88 → 1484.85/1464.89 FPS (+4.9 % / +4.2 %, directional)**, fence p50 21.84/25.82 µs, dwm 124.98/125.97, `vkcube` 571.9 / 835.7 (host load differed), torn 0 / corrupt 0; desc cache ~19.5 ns/frame, stats-off ~70–90 ns/frame; 2-thread copy skipped (1440p 852.0 → 851.2 µs, 4K 2344 → 2269 µs, single-thread already bandwidth-bound) |
+| Taskbar glyph-corruption fixes: 9131 NVIDIA depth-stencil/linear-companion + Venus device-lost propagation; 9132 conservative blt pipeline gate; 9133 present fence for A8/R8 glyph-atlas presents | 9131–9133 | NVIDIA `win11-nv` probe matrix + GpuTest; R4 fresh/reused 60 s rollover; P1 / P2 | NVIDIA Xid 69 zero, probe modes 5/13/21/37 pass, G1 158/180/131 FPS; R4 10/10 clean (61/61 frames, dated XOR 0), P1 dwm 125.88/125.64, flip 1269/1391 FPS, fence 22.2/24.1 µs, zero crashes/TDR, P2 torn 0/339, corrupt 0; UMD 9133 md5 `97056bd3…` |
 
 Dirty-rect partial blits are infrastructure only on this stack: on Win11 with DXVK and the
 system `dxgi.dll`, app-supplied present dirty rects never reach the UMD, so the dirty path
@@ -98,9 +99,9 @@ throughput, uncapped present and `vkcube`.
 - **No QEMU fence-poll gate on synchronous KMD submits** — `VIRTIO_GPU_FLAG_FENCE` removed
   from synchronous CtrlQueue commands; flip present 30 → 1,193 FPS.
 - **Blt-present pipelining** — depth-2 pipeline on flip-model swapchains, 3-slot staging
-  ring, persistent map, early `Flush` overlapping GPU copy and CPU copy; a single slow
-  frame decays the pipeline run instead of resetting it, and early flush only runs on
-  pipelined frames (`BltHysteresis=0` restores the old hard-reset behavior).
+  ring, persistent map, early `Flush` overlapping GPU copy and CPU copy; a slow or
+  settling present is never pipelined (warmup 8, `fast_now` required), and the optional
+  hysteresis decay (`BltHysteresis=1`) also requires a fast current present.
 - **Event-driven fence wait** — the 2D worker sleeps on `ID3D11Fence::SetEventOnCompletion`
   + `WaitForSingleObject` instead of polling a 200 µs timer (`FbEventWait=0`, or any API
   failure, falls back to the timer loop).
@@ -204,11 +205,18 @@ Each release ships only after the guest gate suite passes on a real Windows 11 V
 - **RDP multi-resolution** 1920×1080 → 1920×1129 → 1920×1080 non-black image checks;
   OutputDebugString audit for adapter re-enum/reopen; **Altium 3D** smoke check.
 
-Last qualified build: **`1.0.26361.9130`** — all 8 gate results PASS in the full bundle
+Last full 8-gate bundle: **`1.0.26361.9130`** — all 8 gate results PASS in the full bundle
 (R5, R1, R4, P1, P2, R3, R2, R6 with lowmem): RDP multi-res 100 % non-black, ODS 0
 re-enum / 0 reopen, R3 24/24 and 72/72, 0 App 1000/1001, 0 TDR, 0 new dumps;
 dwm 124.98 / 125.97 FPS, flip 1484.85 / 1464.89 FPS, fence p50 21.84 / 25.82 µs;
 `vkcube` 571.9 / 835.7 FPS (host load varied). Rollback package on the guest: `pkg_9129`.
+
+Current build **`1.0.26361.9133`** — targeted qualification: R4 10/10 clean (9 fresh-boot
+60 s rollover runs + 1 reused-session run, 61/61 frames each), P1 PASS (dwm 125.88 / 125.64
+FPS, flip 1269.17 / 1391.01 FPS, fence p50 21.0 / 23.0 µs, zero crashes/TDR), P2 PASS
+(supported torn 0/339, corrupt 0, flip/GL 4/4), R1/R2 state and event checks verified
+manually (9133 UMD md5 `97056bd3…`, signed KMD, zero TDR/App1000). Full R3/R5/R6/G1 bundle
+was not rerun on 9133.
 Qualification records: [docs/RUST-PARITY-REPORT.md](docs/RUST-PARITY-REPORT.md),
 [docs/RUST-REVIEW-RESOLUTION-2.md](docs/RUST-REVIEW-RESOLUTION-2.md),
 [docs/RUST-PLAN.md](docs/RUST-PLAN.md).
