@@ -45,10 +45,10 @@ vgpu3d-umd/src/config.rs 1 0 0
 vgpu3d-umd/src/device.rs 10 3 0
 vgpu3d-umd/src/device12.rs 11 3 0
 vgpu3d-umd/src/dx12_stubs.rs 4 6 0
-vgpu3d-umd/src/fb.rs 71 14 1
+vgpu3d-umd/src/fb.rs 75 15 1
 vgpu3d-umd/src/kmt.rs 51 14 0
 vgpu3d-umd/src/lib.rs 6 4 0
-vgpu3d-umd/src/os.rs 11 2 2
+vgpu3d-umd/src/os.rs 14 2 2
 vgpu3d-umd/src/scanout.rs 0 1 0
 vgpu3d-umd/src/simd.rs 38 13 0
 vgpu3d-umd/src/staging.rs 8 3 0

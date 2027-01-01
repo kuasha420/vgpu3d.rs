@@ -68,7 +68,9 @@ pub const DLL_PROCESS_ATTACH: u32 = 1;
 pub const DLL_PROCESS_DETACH: u32 = 0;
 pub const SM_REMOTESESSION: c_int = 0x1000;
 
+pub const WAIT_OBJECT_0: u32 = 0;
 pub const WAIT_TIMEOUT: u32 = 258;
+pub const WAIT_FAILED: u32 = 0xFFFF_FFFF;
 pub const INFINITE: u32 = 0xFFFF_FFFF;
 pub const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
 pub const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
@@ -175,6 +177,12 @@ extern "system" {
     ) -> HANDLE;
     pub fn WriteFile(file: HANDLE, buf: *const c_void, len: u32, written: *mut u32, overlapped: *mut c_void) -> BOOL;
     pub fn CloseHandle(h: HANDLE) -> BOOL;
+    pub fn CreateEventW(
+        attrs: *mut c_void,
+        manual_reset: BOOL,
+        initial_state: BOOL,
+        name: *const u16,
+    ) -> HANDLE;
     pub fn WaitForSingleObject(h: HANDLE, ms: u32) -> u32;
     pub fn CreateWaitableTimerExW(
         attrs: *mut c_void,

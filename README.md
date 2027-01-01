@@ -10,7 +10,7 @@ No GPU passthrough, no second card, no vGPU licence. The host keeps its desktop.
 ![Guest: Windows 11 x64](https://img.shields.io/badge/guest-Windows%2011%20x64-0078D6?logo=windows11&logoColor=white)
 ![Host: QEMU/KVM](https://img.shields.io/badge/host-QEMU%2FKVM-FF6600?logo=qemu&logoColor=white)
 ![UMD: Rust](https://img.shields.io/badge/UMD-Rust-dea584?logo=rust&logoColor=white)
-![Release](https://img.shields.io/badge/release-1.0.26361.9127-brightgreen)
+![Release](https://img.shields.io/badge/release-1.0.26361.9128-brightgreen)
 [![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)
 
 </div>
@@ -31,8 +31,8 @@ tooling, with the performance and stability work on top:
 - **RDP-compatible 3D acceleration**: 125 Hz DWM composition, pipelined D3D11 blt/flip present,
   shared-texture Vulkan WSI that bypasses the CPU readback, a fixed OpenGL/Zink tear
   path, and crash-free session transitions.
-- **Measured performance**: D3D11 flip present 30 FPS (upstream baseline) → **~1,400 FPS**;
-  blt present 15 FPS → **~760–970 FPS**; `vkcube` mailbox 527 → **~795 FPS**;
+- **Measured performance**: D3D11 flip present 30 FPS (upstream baseline) → **~1,400–1,450 FPS**;
+  blt present 15 FPS → **~760–970 FPS**; `vkcube` mailbox 527 → **~735–823 FPS**;
   DWM composition 32 → **126 FPS**.
 - **Stability and memory safety**: RDP reconnect crashes, tearing, stale-pointer/UAF
   teardown bugs and boot-guard recovery are fixed; SIMD kernels are safe-slice Rust with
@@ -53,7 +53,7 @@ Test platform: AMD Ryzen 7 9700X with integrated RDNA2 GPU (Mesa RADV / Venus), 
 
 ### Against the upstream baseline (`1.0.26361.9004`)
 
-| Benchmark | API | Upstream `9004` | Current (`1.0.26361.9127` class) | Gain |
+| Benchmark | API | Upstream `9004` | Current (`1.0.26361.9128` class) | Gain |
 |---|---|---:|---:|---:|
 | `win32_dwm_flush` (DWM composition) | Win32 | 32.2 FPS | **125.9 FPS** (125–126) | 3.9× |
 | `d3d11_3d_flip_720p` (flip present) | D3D11 | 29.7 FPS | **~1,400 FPS** (quiet rerun 1,450.7 / 1,423.0) | ~47× |
@@ -78,6 +78,7 @@ Full tables: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 | OpenGL tear fix (`minImageCount` clamp) | 9125 | P2 tear check, GL mode | 0 torn / 0 corrupt (was 1–2 tears per ~100 frames) |
 | Round-2 soundness/concurrency fixes | 9126 | P1 / P2 / RDP multi-res | dwm 125.86 / flip 1400.71, fence 23.6 / 23.0 µs, torn 0 / corrupt 0, RDP 100 % non-black |
 | Phase A blt SIMD — resolved kernels, AVX2 swizzle, fused 1-pass WC copy+swizzle, NT stores behind `BltNtStore` | 9127 | copy/swizzle microbench; `vkcube`; P1 / P2 | 800×600 cold copy **−20 % time / +25 % GB/s**; RGBA swizzle warm **−18–31 %**, cold −13–18 %; fused 1-pass **1.23–1.28×** vs two-pass; NT stores 1.4–1.9× slower → default OFF; dwm 125.11/125.09, flip 1326.09/1350.90, `vkcube` 695.8 / 719.8, torn 0 / corrupt 0 |
+| Phase B — event-driven fence wait (`FbEventWait`) + blt pipeline hysteresis (`BltHysteresis`) | 9128 | blt A/B; injected 70 ms stall; `vkcube`; P1 / P2 | steady blt 630.58 vs 542.77 FPS (**+16 %**), p50 1.503 vs 1.630 ms, p99 3.22 vs 4.965 ms; injected stall fence wait 167 vs 894 µs (**−82 %**); dwm 126.30/126.06, flip 1449.24/1430.02, fence 23.94/26.07 µs, `vkcube` 735.6 / 823.3, torn 0 / corrupt 0 |
 
 Present-path headroom (Phase 7/8 profiling, 720p): flip clear p50 **0.514 ms** (1,713 FPS),
 blt clear **1.022 ms** (904 FPS), 1080p blt **3.743 ms** (263 FPS). Under RDP the 2D desktop
@@ -90,7 +91,12 @@ throughput, uncapped present and `vkcube`.
 - **No QEMU fence-poll gate on synchronous KMD submits** — `VIRTIO_GPU_FLAG_FENCE` removed
   from synchronous CtrlQueue commands; flip present 30 → 1,193 FPS.
 - **Blt-present pipelining** — depth-2 pipeline on flip-model swapchains, 3-slot staging
-  ring, persistent map, early `Flush` overlapping GPU copy and CPU copy.
+  ring, persistent map, early `Flush` overlapping GPU copy and CPU copy; a single slow
+  frame decays the pipeline run instead of resetting it, and early flush only runs on
+  pipelined frames (`BltHysteresis=0` restores the old hard-reset behavior).
+- **Event-driven fence wait** — the 2D worker sleeps on `ID3D11Fence::SetEventOnCompletion`
+  + `WaitForSingleObject` instead of polling a 200 µs timer (`FbEventWait=0`, or any API
+  failure, falls back to the timer loop).
 - **AVX2 staging copy** — runtime-detected 256-bit streaming copy for write-combined GPU
   memory (4 KiB–16 MiB, registry kill-switch `BltAvx2=0`), CRT `memcpy` fallback; AVX2
   256-bit swizzle and a fused one-pass copy+swizzle path for WC surfaces. Non-temporal
@@ -166,9 +172,9 @@ Quality gates enforced on every build:
   `unwrap_used`, `expect_used`, `indexing_slicing` gates; raw-pointer helpers are
   `unsafe fn` with documented preconditions.
 - Unsafe budget tracked per file (`rust/unsafe-budget.txt`, `docs/RUST-UNSAFE-AUDIT.md`):
-  432 blocks / 375 unsafe functions / 3 unsafe impls across 54 files (generated ABI
+  439 blocks / 376 unsafe functions / 3 unsafe impls across 54 files (generated ABI
   reported separately).
-- Host tests: abi 3, umd 61, xtask 6; clippy clean for `x86_64-pc-windows-gnu`.
+- Host tests: abi 3, umd 63, xtask 6; clippy clean for `x86_64-pc-windows-gnu`.
 - **64-bit Rust UMD**: `vgpu_d3d11_32.dll` stays on the legacy C backend for WOW64
   processes; the x64 Rust DLL is never loaded there.
 
@@ -187,11 +193,11 @@ Each release ships only after the guest gate suite passes on a real Windows 11 V
 - **RDP multi-resolution** 1920×1080 → 1920×1129 → 1920×1080 non-black image checks;
   OutputDebugString audit for adapter re-enum/reopen; **Altium 3D** smoke check.
 
-Last qualified build: **`1.0.26361.9127`** — gate bundle PASS with the known single-frame
-R4 UI-capture transient (standalone R4 reruns 4/5 PASS, 21/21 non-black); RDP multi-res
-100 % non-black, ODS 0 re-enum / 0 reopen, R3 24/24 and 72/72, 0 App 1000/1001,
-0 TDR, 0 new dumps; `vkcube` 695.8 / 719.8 FPS. Rollback package on the guest:
-`pkg_9126`.
+Last qualified build: **`1.0.26361.9128`** — all 7 gate results PASS in the full bundle
+(R5, R1, R4, P1, P2, R3, R2, R6 with lowmem): RDP multi-res 100 % non-black, ODS 0
+re-enum / 0 reopen, R3 24/24 and 72/72, 0 App 1000/1001, 0 TDR, 0 new dumps;
+dwm 126.30 / 126.06 FPS, flip 1449.24 / 1430.02 FPS, fence p50 23.94 / 26.07 µs;
+`vkcube` 735.6 / 823.3 FPS. Rollback package on the guest: `pkg_9127`.
 Qualification records: [docs/RUST-PARITY-REPORT.md](docs/RUST-PARITY-REPORT.md),
 [docs/RUST-REVIEW-RESOLUTION-2.md](docs/RUST-REVIEW-RESOLUTION-2.md),
 [docs/RUST-PLAN.md](docs/RUST-PLAN.md).
@@ -217,8 +223,8 @@ The Venus DLL (`vulkan_virtio.dll`) is built from the same tree; never build it 
 
 Host and guest setup, package layout, INF/DriverVer and install steps are in
 [docs/SETUP.md](docs/SETUP.md) and [docs/HOST-SETUP.md](docs/HOST-SETUP.md).
-Runtime knobs live under `HKLM\SOFTWARE\vgpu` (e.g. `BltAvx2=0`, `WsiShared=0`;
-env `VGPU_WSI_SHARED=0`).
+Runtime knobs live under `HKLM\SOFTWARE\vgpu` (e.g. `BltAvx2=0`, `WsiShared=0`,
+`FbEventWait=0`, `BltHysteresis=0`, `BltNtStore=0`; env `VGPU_WSI_SHARED=0`).
 
 ---
 

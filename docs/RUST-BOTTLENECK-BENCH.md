@@ -268,3 +268,59 @@ iteration.
 - Raw data/scripts: workspace `phaseA_bench/` (`probe_phaseA.cpp/.exe`,
   `raw_micro/probe_phaseA_t1.txt`, `run_phaseA_micro.py`, `run_bench_ab.py`,
   `ab_def/`, `ab_nt/`, `ab_noavx/`).
+
+## Phase B fence wait and blt pipeline — guest A/B and 9128 decision
+
+Date: 2026-12-31. Guest build under test 9128 (`5ADB8A93…`); all A/B runs
+on the RELEASE UMD via session-scoped RDP tasks (host load 4–6, noisy
+host, so run-to-run deltas are directional unless repeated).
+
+**#5 blt pipeline hysteresis + gated early flush** (`blt_hyst_probe.exe`,
+windowed 1600×900 blt-model swapchain, `--stall-every 0` steady and
+`--stall-every 6 --stall-ms 70` injected stalls; `results/20261231_step_9128_ab/phaseb_ab.json`):
+
+| trial | mode | frames | fps | mean ms | p50 ms | p99 ms | blt wait µs | copy µs | gap µs |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| steady | hyst on | 3153 | 630.58 | 1.586 | 1.503 | 3.22 | 80.7 | 442.1 | 1081.3 |
+| steady | hyst off (9127) | 2714 | 542.77 | 1.842 | 1.630 | 4.965 | 141.4 | 479.4 | 1280.0 |
+| stall 70 ms/6 f, a / b | hyst on | 1379 / 1379 | 138.54 / 137.90 | 7.187 / 7.238 | 1.652 / 1.651 | 86.50 / 86.35 | 167.1 / 160.3 | 443.6 / 438.8 | 6643.8 / 6691.3 |
+| stall 70 ms/6 f, a / b | hyst off (9127) | 1349 / 1341 | 135.59 / 134.06 | 7.328 / 7.407 | 2.244 / 2.267 | 80.55 / 80.87 | 894.2 / 903.3 | 410.1 / 424.0 | 6099.1 / 6122.0 |
+
+- Steady: +16.2 % FPS (630.6 vs 542.8), p50 −7.8 %, p99 −35.1 %, blt
+  `wait` −43 %, present gap −15.5 % (single run each; directional).
+- Stalled (n=2 per mode): p50 −26.0 %, fence `wait` −82 %, fps +2.9 %;
+  p99 +5.9 ms because hysteresis keeps queuing through the stall (p99
+  is dominated by the injected stall itself, 70 ms).
+- Decision: default `BltHysteresis=1`; `BltHysteresis=0` /
+  `VGPU_BLT_HYSTERESIS=0` restores the 9127 hard-reset/warmup-8/old-flush
+  behaviour exactly (kill switch, logged at load).
+
+**#4 fence event wait** (`exp_fbev_anim.py`; `Scanout=fb` fb-async path,
+DWM driven by a GDI/WinForms animator with no D3D app so DWM's own
+`vgpu: fb async stats` is the measurement; in-session DBWIN listener;
+`results/20261231_step_9128_fbev_anim/fbev_anim.json`):
+
+| mode | trials | fb async frames | updated % | gpu µs | escape µs | dropped | DWM CPU s/s | DWM restarts |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| event wait on | 2 | 3600 | 4.3 | 1488.5 | 471.0 | 0 | 0.202 | 0 |
+| timer loop off (9127) | 2 | 3000 (1 trial lost to restart) | 3.6 | 1464.4 | 458.6 | 0 | 0.193 (1 valid trial) | 1 |
+
+- Load-time knob lines captured in both modes (`fb event wait on` /
+  `fb event wait off (timer loop)`) plus `fb presents asynchronous
+  (3 slots, 1920x1080)`; DWM ~68 fps composition, ~600-frame stats window.
+- Result: neutral within noise — fence-wait latency +1.6 %, escape +2.7 %,
+  DWM CPU +4.8 % (on vs one valid off trial); updated % and dropped (0)
+  equal. Timer-loop wakeups (200 µs) are a small share of DWM CPU at this
+  frame rate, so no guest-visible gain was measured. Kept default-on
+  (`FbEventWait=1`): one arm+wait per frame instead of N×200 µs polls, no
+  regression, and any failure falls back to the 9127 timer loop
+  automatically. VMEXIT rate could not be measured (`kvm_stat` absent,
+  `/sys/kernel/debug/kvm` permission denied).
+- Caveat: forced `Scanout=framebuffer copy` (default is `blob`) is
+  unstable for DWM independent of this change — `dxvk_d3d11.dll` APPCRASH
+  with both `FbEventWait` modes (off trial dwm.exe.5264 +0x43c2a2; on
+  trials clean in the animator A/B; probe-driven fb sessions restarted
+  DWM in both modes, pre-existing). Default `Scanout=blob` (all gates/RDP/
+  vkcube) unaffected.
+- Raw data/scripts: scratch `exp_fbev_anim.py`, `anim.ps1`,
+  `blt_hyst_probe.cpp`; results `20261231_step_9128_{ab,fbev_anim,fbev_ods}`.

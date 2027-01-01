@@ -397,6 +397,75 @@ fn blt_early_flush() -> bool {
     crate::config::config().blt_early_flush
 }
 
+/// `BltHysteresis` (default on): decays the fast-frame run on a slow frame,
+/// uses a 3-frame warmup and gates the early flush on `pipelined`. Off restores
+/// the pre-9128 hard reset (warmup 8, unconditional early flush).
+fn blt_hysteresis() -> bool {
+    crate::config::config().blt_hysteresis
+}
+
+/// #5 blt pipelining hysteresis: decay the fast-frame run by this much on a
+/// single slow frame instead of resetting to zero.
+const BLT_FAST_DECAY: u32 = 2;
+/// Frames less than 50 ms apart (QPF/20) count as a fast run.
+const BLT_FAST_DIV: i64 = 20;
+/// An idle gap over 250 ms (QPF/4) hard-resets the fast run.
+const BLT_IDLE_RESET_DIV: i64 = 4;
+/// Warmup frames before pipelining resumes: 3 with hysteresis, 8 legacy.
+const BLT_FAST_WARMUP: u32 = 3;
+const BLT_FAST_WARMUP_LEGACY: u32 = 8;
+
+/// Next fast-frame run counter for a present at `now_qpc` following
+/// `last_qpc`. With hysteresis, one slow frame decays the run by
+/// `BLT_FAST_DECAY` and only an idle gap over 250 ms resets it; without, any
+/// slow frame resets it to zero (pre-9128).
+fn next_blt_fast_run(
+    fast_run: u32,
+    last_qpc: i64,
+    now_qpc: i64,
+    qpf: i64,
+    hysteresis: bool,
+) -> u32 {
+    if last_qpc == 0 {
+        return 0;
+    }
+    let gap = now_qpc.saturating_sub(last_qpc);
+    let fast = gap < qpf / BLT_FAST_DIV;
+    if fast {
+        return (fast_run + 1).min(1000);
+    }
+    if !hysteresis {
+        return 0;
+    }
+    if gap > qpf / BLT_IDLE_RESET_DIV {
+        0
+    } else {
+        fast_run.saturating_sub(BLT_FAST_DECAY)
+    }
+}
+
+/// Warmup frames required before the pipeline ships an older frame.
+fn blt_fast_warmup(hysteresis: bool) -> u32 {
+    if hysteresis {
+        BLT_FAST_WARMUP
+    } else {
+        BLT_FAST_WARMUP_LEGACY
+    }
+}
+
+/// Whether this present ships the earlier pipeline frame: pipeline depth and
+/// staging ring primed and the fast run past the warmup.
+fn blt_pipelined(eff_depth: u32, blt_frames: u32, fast_run: u32, hysteresis: bool) -> bool {
+    eff_depth >= 1 && blt_frames >= eff_depth && fast_run >= blt_fast_warmup(hysteresis)
+}
+
+/// Early flush (P1) decision: with hysteresis it only runs while the pipeline
+/// is active (an unpipelined present is about to wait for its own copy
+/// anyway); without, it stays unconditional (pre-9128).
+fn blt_should_early_flush(pipelined: bool, early_flush: bool, hysteresis: bool) -> bool {
+    early_flush && (pipelined || !hysteresis)
+}
+
 /// P2: keep the blt-source ring slots mapped for the resource lifetime
 /// instead of pfnLockCb/pfnUnlockCb every present. On unless
 /// `HKLM\SOFTWARE\vgpu BltPersistentMap` = 0.
@@ -710,19 +779,21 @@ pub unsafe extern "C" fn vgpuBltSource(
     let mut bt = [0i64; 5];
     // SAFETY: QueryPerformanceCounter writes through a valid stack pointer.
     unsafe { winapi::QueryPerformanceCounter(&mut bt[0]) };
-    // Pipelining: after a run of 8 consecutive presents less than 50 ms apart
+    // Pipelining: after a short run of presents less than 50 ms apart
     // (sustained animation, not a startup/recovery burst), ship a frame whose
     // staging copy was queued (and flushed early, see P1) one or two presents
-    // ago and has finished, instead of waiting for this one.
+    // ago and has finished, instead of waiting for this one. With hysteresis
+    // (#5) a single slow frame decays the run instead of resetting it, and
+    // only an idle gap over 250 ms hard-resets it.
     let qpf = crate::stats::qpf();
-    let last_qpc = src.vgpuLastBltQpc;
-    let fast_run = src.vgpuFastRun;
-    let fast = last_qpc != 0 && bt[0] - last_qpc < qpf / 20;
-    let new_fast = if fast {
-        (fast_run + 1).min(1000)
-    } else {
-        0
-    };
+    let hysteresis = blt_hysteresis();
+    let new_fast = next_blt_fast_run(
+        src.vgpuFastRun,
+        src.vgpuLastBltQpc,
+        bt[0],
+        qpf,
+        hysteresis,
+    );
     src.vgpuFastRun = new_fast;
     src.vgpuLastBltQpc = bt[0];
     let depth = blt_pipeline();
@@ -744,7 +815,7 @@ pub unsafe extern "C" fn vgpuBltSource(
         .get(stg_slot)
         .copied()
         .unwrap_or(core::ptr::null_mut());
-    let pipelined = eff_depth >= 1 && blt_frames >= eff_depth && new_fast >= 8;
+    let pipelined = blt_pipelined(eff_depth, blt_frames, new_fast, hysteresis);
     let readback = if pipelined {
         let offset = (eff_depth as usize) % VGPU_BLT_STAGING_RING;
         src.pVgpuStagingRing
@@ -781,7 +852,8 @@ pub unsafe extern "C" fn vgpuBltSource(
         }
         // P1: submit the batch now so the GPU executes the copy while this
         // thread's previous frame memcpy / KMD blt present is still running.
-        if blt_early_flush() {
+        // With hysteresis (#5) only a pipelined present pays for the flush.
+        if blt_should_early_flush(pipelined, blt_early_flush(), hysteresis) {
             // SAFETY: ctx is the live device context; read vtable slot.
             let flush = unsafe { (*(*ctx).lpVtbl).Flush };
             if let Some(flush) = flush {
@@ -1056,6 +1128,63 @@ mod tests {
         let all = q.take_all();
         assert_eq!(all, vec![(0x2000, 22), (0x3000, 44)]);
         assert!(q.entries.is_empty());
+    }
+
+    #[test]
+    fn blt_hysteresis_decays_instead_of_resetting() {
+        // QPF 10 MHz -> 50 ms = 500_000 ticks, 250 ms = 2_500_000 ticks.
+        let qpf = 10_000_000i64;
+        let fast = 100_000; // 10 ms
+        let slow = 600_000; // 60 ms: past the 50 ms fast threshold, under idle
+        let idle = 2_600_000; // 260 ms: idle reset
+        // No previous present (last_qpc == 0) never counts as fast.
+        assert_eq!(next_blt_fast_run(8, 0, fast, qpf, true), 0);
+        // A run of 8 fast presents stays 8; one slow frame decays it to 6 with
+        // hysteresis, while the legacy mode hard-resets it to 0.
+        assert_eq!(next_blt_fast_run(8, 1_000_000, 1_000_000 + fast, qpf, true), 9);
+        assert_eq!(next_blt_fast_run(8, 1_000_000, 1_000_000 + slow, qpf, true), 6);
+        assert_eq!(next_blt_fast_run(8, 1_000_000, 1_000_000 + slow, qpf, false), 0);
+        // Decay saturates at zero; an idle gap over 250 ms hard-resets.
+        assert_eq!(next_blt_fast_run(1, 1_000_000, 1_000_000 + slow, qpf, true), 0);
+        assert_eq!(next_blt_fast_run(8, 1_000_000, 1_000_000 + idle, qpf, true), 0);
+        // Exactly 250 ms is not idle yet (only > 250 ms resets).
+        assert_eq!(next_blt_fast_run(8, 1_000_000, 1_000_000 + 2_500_000, qpf, true), 6);
+        // The 50 ms boundary: 49 ms is fast, 50 ms is slow.
+        assert_eq!(next_blt_fast_run(2, 100_000, 100_000 + 490_000, qpf, true), 3);
+        assert_eq!(next_blt_fast_run(2, 100_000, 100_000 + 500_000, qpf, true), 0);
+        // No previous present: never counts as fast.
+        assert_eq!(next_blt_fast_run(5, 0, 100_000, qpf, true), 0);
+        // Saturated clock skew is treated as fast, capped at 1000.
+        assert_eq!(next_blt_fast_run(1000, 5_000_000, 4_000_000, qpf, true), 1000);
+    }
+
+    #[test]
+    fn blt_hysteresis_warmup_and_flush_gating() {
+        // Warmup is 3 with hysteresis, 8 legacy.
+        assert_eq!(blt_fast_warmup(true), 3);
+        assert_eq!(blt_fast_warmup(false), 8);
+        assert!(!blt_pipelined(2, 10, 2, true));
+        assert!(blt_pipelined(2, 10, 3, true));
+        assert!(!blt_pipelined(2, 10, 7, false));
+        assert!(blt_pipelined(2, 10, 8, false));
+        // Depth and staging ring must be primed.
+        assert!(!blt_pipelined(0, 10, 100, true));
+        assert!(!blt_pipelined(2, 1, 100, true));
+        // Early flush runs only when pipelined under hysteresis; legacy keeps
+        // the unconditional flush.
+        assert!(blt_should_early_flush(true, true, true));
+        assert!(!blt_should_early_flush(false, true, true));
+        assert!(blt_should_early_flush(false, true, false));
+        assert!(!blt_should_early_flush(true, false, true));
+        // Recovery after one slow frame: pipeline stays active with
+        // hysteresis (run 8 -> 6 -> 7) and would drop for legacy (8 -> 0).
+        let qpf = 10_000_000i64;
+        let mut run = 8u32;
+        run = next_blt_fast_run(run, 1_000_000, 1_000_000 + 600_000, qpf, true);
+        assert!(blt_pipelined(2, 10, run, true));
+        run = next_blt_fast_run(run, 1_600_000, 1_600_000 + 10_000, qpf, true);
+        assert!(blt_pipelined(2, 10, run, true));
+        assert!(!blt_pipelined(2, 10, next_blt_fast_run(8, 1_000_000, 1_600_000, qpf, false), false));
     }
 
     #[test]

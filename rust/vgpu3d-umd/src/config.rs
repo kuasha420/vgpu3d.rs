@@ -2,9 +2,9 @@
 //! environment.
 //!
 //! Replaces the scattered per-module `OnceLock`s / registry reads for
-//! `Scanout`, `BltPipeline`, `BltEarlyFlush`, `BltPersistentMap`, `BltAvx2`,
-//! `BltNtStore`, `FbAsync`, `LinearBackbuffer`, `TearCheck` and
-//! `VGPU_STATS_EVERY`. The
+//! `Scanout`, `BltPipeline`, `BltEarlyFlush`, `BltHysteresis`,
+//! `BltPersistentMap`, `BltAvx2`, `BltNtStore`, `FbAsync`, `FbEventWait`,
+//! `LinearBackbuffer`, `TearCheck` and `VGPU_STATS_EVERY`. The
 //! registry value names, defaults, clamps and ODS log lines are unchanged; the
 //! active overrides are logged from `load`.
 
@@ -29,6 +29,11 @@ pub struct VgpuConfig {
     pub blt_pipeline: u32,
     /// `BltEarlyFlush` (REG_DWORD, default 1).
     pub blt_early_flush: bool,
+    /// `BltHysteresis` (REG_DWORD, default 1): decay the blt fast-frame run by
+    /// 2 on one slow frame (hard reset only after >250 ms idle), lower the
+    /// warmup to 3 frames, and gate the early flush on `pipelined`. 0 restores
+    /// the pre-9128 hard reset (warmup 8) and unconditional early flush.
+    pub blt_hysteresis: bool,
     /// `BltPersistentMap` (REG_DWORD, default 1).
     pub blt_persistent_map: bool,
     /// `BltAvx2` (REG_DWORD, default 1).
@@ -38,6 +43,10 @@ pub struct VgpuConfig {
     pub blt_nt_store: bool,
     /// `FbAsync` (REG_DWORD, default 1).
     pub fb_async: bool,
+    /// `FbEventWait` (REG_DWORD, default 1): the fb_worker waits on a fence
+    /// `SetEventOnCompletion` auto-reset event instead of polling with a
+    /// 200 us waitable timer. 0 (or any failure) uses the timer loop.
+    pub fb_event_wait: bool,
     /// `LinearBackbuffer` (REG_DWORD): `Some(on)` forced, `None` = probe.
     pub linear_backbuffer: Option<bool>,
     /// `TearCheck` (REG_DWORD, default 0).
@@ -58,10 +67,12 @@ impl VgpuConfig {
             scanout_blob: false,
             blt_pipeline: 2,
             blt_early_flush: true,
+            blt_hysteresis: true,
             blt_persistent_map: true,
             blt_avx2: true,
             blt_nt_store: BLT_NT_STORE_DEFAULT,
             fb_async: true,
+            fb_event_wait: true,
             linear_backbuffer: None,
             tear_check: false,
             stats_every: STATS_EVERY_DEFAULT,
@@ -96,10 +107,12 @@ impl VgpuConfig {
         scanout_blob: bool,
         blt_pipeline_raw: u32,
         blt_early_flush: bool,
+        blt_hysteresis: bool,
         blt_persistent_map: bool,
         blt_avx2: bool,
         blt_nt_store: bool,
         fb_async: bool,
+        fb_event_wait: bool,
         linear_backbuffer: Option<bool>,
         tear_check: bool,
         stats_every_raw: Option<i32>,
@@ -109,10 +122,12 @@ impl VgpuConfig {
             scanout_blob,
             blt_pipeline: Self::clamp_blt_pipeline(blt_pipeline_raw),
             blt_early_flush,
+            blt_hysteresis,
             blt_persistent_map,
             blt_avx2,
             blt_nt_store,
             fb_async,
+            fb_event_wait,
             linear_backbuffer,
             tear_check,
             stats_every: Self::clamp_stats_every(stats_every_raw),
@@ -145,6 +160,7 @@ fn load() -> VgpuConfig {
     };
     let blt_pipeline_raw = os::reg_dword(c"BltPipeline", 2);
     let blt_early_flush = os::reg_dword(c"BltEarlyFlush", 1) != 0;
+    let blt_hysteresis = os::reg_dword(c"BltHysteresis", 1) != 0;
     let blt_persistent_map = os::reg_dword(c"BltPersistentMap", 1) != 0;
     let blt_avx2 = os::reg_dword(c"BltAvx2", 1) != 0;
     // Non-empty VGPU_BLT_NT_STORE wins over the registry value; anything whose
@@ -157,6 +173,7 @@ fn load() -> VgpuConfig {
         None => os::reg_dword(c"BltNtStore", u32::from(BLT_NT_STORE_DEFAULT)) != 0,
     };
     let fb_async = os::reg_dword(c"FbAsync", 1) != 0;
+    let fb_event_wait = os::reg_dword(c"FbEventWait", 1) != 0;
     let linear_backbuffer = os::reg_dword_opt(c"LinearBackbuffer").map(|v| v != 0);
     let tear_check = os::reg_dword(c"TearCheck", 0) != 0;
     let stats_every_raw = os::getenv_a::<64>(c"VGPU_STATS_EVERY")
@@ -175,10 +192,12 @@ fn load() -> VgpuConfig {
         scanout_blob,
         blt_pipeline_raw,
         blt_early_flush,
+        blt_hysteresis,
         blt_persistent_map,
         blt_avx2,
         blt_nt_store,
         fb_async,
+        fb_event_wait,
         linear_backbuffer,
         tear_check,
         stats_every_raw,
@@ -195,6 +214,10 @@ fn load() -> VgpuConfig {
         if cfg.blt_early_flush { "on" } else { "off" }
     );
     tr_log!(
+        "vgpu: blt pipeline hysteresis {}",
+        if cfg.blt_hysteresis { "on" } else { "off (legacy reset)" }
+    );
+    tr_log!(
         "vgpu: blt persistent map {}",
         if cfg.blt_persistent_map { "on" } else { "off" }
     );
@@ -208,6 +231,10 @@ fn load() -> VgpuConfig {
             if on { "on" } else { "off" }
         );
     }
+    tr_log!(
+        "vgpu: fb event wait {}",
+        if cfg.fb_event_wait { "on" } else { "off (timer loop)" }
+    );
     tr_log!(
         "vgpu: WSI shared back buffers {}",
         if cfg.wsi_shared { "on" } else { "off (CPU upload path)" }
@@ -255,6 +282,8 @@ mod tests {
             false,
             false,
             false,
+            false,
+            false,
             Some(true),
             true,
             Some(1),
@@ -265,10 +294,12 @@ mod tests {
         assert!(c.scanout_blob && c.tear_check);
         assert!(
             !c.blt_early_flush
+                && !c.blt_hysteresis
                 && !c.blt_persistent_map
                 && !c.blt_avx2
                 && !c.blt_nt_store
                 && !c.fb_async
+                && !c.fb_event_wait
         );
         assert_eq!(c.linear_backbuffer, Some(true));
         assert!(!c.wsi_shared);
@@ -278,7 +309,9 @@ mod tests {
             true,
             true,
             true,
+            true,
             false,
+            true,
             true,
             None,
             false,
@@ -294,10 +327,12 @@ mod tests {
         assert!(!d.scanout_blob);
         assert_eq!(d.blt_pipeline, 2);
         assert!(d.blt_early_flush);
+        assert!(d.blt_hysteresis);
         assert!(d.blt_persistent_map);
         assert!(d.blt_avx2);
         assert_eq!(d.blt_nt_store, BLT_NT_STORE_DEFAULT);
         assert!(d.fb_async);
+        assert!(d.fb_event_wait);
         assert_eq!(d.linear_backbuffer, None);
         assert!(!d.tear_check);
         assert_eq!(d.stats_every, 600);

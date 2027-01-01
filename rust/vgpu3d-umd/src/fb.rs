@@ -340,6 +340,22 @@ unsafe fn fence_completed(fence: *mut tr::ID3D11Fence) -> u64 {
     }
 }
 
+/// Arms `event` to be signalled when `fence` reaches `value` (#4). Returns
+/// `E_FAIL` when the fence exposes no `SetEventOnCompletion` slot.
+unsafe fn fence_set_event(
+    fence: *mut tr::ID3D11Fence,
+    value: u64,
+    event: winapi::HANDLE,
+) -> HRESULT {
+    // SAFETY: fence is a live COM fence; read its SetEventOnCompletion slot.
+    let f = unsafe { (*(*fence).lpVtbl).SetEventOnCompletion };
+    match f {
+        // SAFETY: f is the fence's SetEventOnCompletion and fence/event are live.
+        Some(f) => unsafe { f(fence, value, event) },
+        None => winapi::E_FAIL,
+    }
+}
+
 unsafe fn ctx_map(
     ctx: *mut tr::ID3D11DeviceContext1,
     res: *mut tr::ID3D11Resource,
@@ -807,9 +823,14 @@ unsafe fn fb_async_present(
 }
 
 unsafe extern "system" fn fb_worker(_arg: *mut c_void) -> u32 {
-    // High-resolution waitable timer; `None` if creation fails (falls back to
-    // SwitchToThread spinning exactly like the previous null-handle check).
+    // High-resolution waitable timer used by the polling fallback; `None` if
+    // creation fails (falls back to SwitchToThread spinning exactly like the
+    // previous null-handle check). `event` is the fence completion auto-reset
+    // event (#4) used when FbEventWait is on; any failure falls back to the
+    // timer loop for the rest of the worker's life.
     let timer = crate::os::WaitableTimer::new();
+    let event = crate::os::AutoResetEvent::new();
+    let mut use_event = crate::config::config().fb_event_wait && event.is_some();
     loop {
         let job: FbJob;
         {
@@ -862,8 +883,9 @@ unsafe extern "system" fn fb_worker(_arg: *mut c_void) -> u32 {
             }
         };
 
-        // wait for the readback: yield first, then sleep in 200 us steps; give
-        // up after 2 s (the frame is then copied as it is)
+        // wait for the readback: yield first, then block on the fence's
+        // SetEventOnCompletion event (falling back to the 200 us timer loop);
+        // give up after 2 s (the frame is then copied as it is)
         // SAFETY: GetTickCount64 has no pointer preconditions.
         let deadline = unsafe { winapi::GetTickCount64() } + 2000;
         let mut spins: u32 = 0;
@@ -876,7 +898,8 @@ unsafe extern "system" fn fb_worker(_arg: *mut c_void) -> u32 {
                 break;
             }
             // SAFETY: GetTickCount64 has no pointer preconditions.
-            if unsafe { winapi::GetTickCount64() } > deadline {
+            let now = unsafe { winapi::GetTickCount64() };
+            if now > deadline {
                 static N: AtomicI32 = AtomicI32::new(0);
                 if N.fetch_add(1, Ordering::SeqCst) < 3 {
                     tr_log!(
@@ -885,6 +908,56 @@ unsafe extern "system" fn fb_worker(_arg: *mut c_void) -> u32 {
                     );
                 }
                 break;
+            }
+            if use_event {
+                if spins < 8 {
+                    // Short GPU copies finish while spinning; only arm the
+                    // event once the fence is still pending after the yield.
+                    // SAFETY: SwitchToThread has no pointer preconditions.
+                    unsafe { winapi::SwitchToThread() };
+                    spins += 1;
+                    continue;
+                }
+                let ev = match event.as_ref() {
+                    Some(ev) => ev,
+                    None => {
+                        use_event = false;
+                        continue;
+                    }
+                };
+                // SAFETY: ev is our auto-reset event handle and fence is live.
+                let hr = unsafe { fence_set_event(fence, job.value, ev.as_raw()) };
+                if winapi::succeeded(hr) {
+                    let remain = deadline.saturating_sub(now).clamp(1, 2000) as u32;
+                    // SAFETY: ev is our auto-reset event handle.
+                    let w = ev.wait_ms(remain);
+                    if w == winapi::WAIT_OBJECT_0 || w == winapi::WAIT_TIMEOUT {
+                        // Signalled: re-check the fence (breaks next iteration).
+                        // Timed out: the deadline check breaks next iteration.
+                        spins += 1;
+                        continue;
+                    }
+                    static EW: AtomicI32 = AtomicI32::new(0);
+                    if EW.fetch_add(1, Ordering::SeqCst) < 3 {
+                        tr_log!(
+                            "vgpu: fb async: event wait failed 0x{:08x}; timer fallback",
+                            w
+                        );
+                    }
+                    use_event = false;
+                    spins += 1;
+                    continue;
+                }
+                static SE: AtomicI32 = AtomicI32::new(0);
+                if SE.fetch_add(1, Ordering::SeqCst) < 3 {
+                    tr_log!(
+                        "vgpu: fb async: SetEventOnCompletion failed 0x{:08x}; timer fallback",
+                        hr as u32
+                    );
+                }
+                use_event = false;
+                spins += 1;
+                continue;
             }
             if spins < 32 || timer.is_none() {
                 // SAFETY: SwitchToThread has no pointer preconditions.
@@ -992,7 +1065,8 @@ unsafe extern "system" fn fb_worker(_arg: *mut c_void) -> u32 {
         );
         CV_DONE.notify_all();
     }
-    // `timer` (an `os::WaitableTimer`) closes its handle on drop.
+    // `timer` (an `os::WaitableTimer`) and `event` (an `os::AutoResetEvent`)
+    // close their handles on drop.
     0
 }
 

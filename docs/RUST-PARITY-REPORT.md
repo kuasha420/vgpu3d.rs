@@ -466,6 +466,7 @@ Full item table + evidence: `docs/RUST-REVIEW-RESOLUTION-2.md`.
 |---|---|---|---:|---:|---:|---|---|
 | 9126 | Round-2 fixes (`438856a`, `3c78cf6`, `ed8cf59`, `e2c5a5c`) | `5001227C3FA9D605C95B2FB3BC087A81` | 125.86 / 125.89 | 1400.71 / 1154.96 | 23.64 / 23.01 | cap 344 / torn 0 / corrupt 0 | R1,R2,R3,R4,R5,R6,P1,P2 all PASS (`results/20261231_step_9126_full7`) |
 | 9127 | Phase A blt SIMD (`29e8d60`): resolved copy kernels, AVX2 swizzle/fused WC, `BltNtStore` knob (default off after A/B) | `9FBCC62E9CB9BC8B1C49D70681F701DA` | 125.11 / 125.09 | 1326.09 / 1350.90 | 23.29 / 22.94 | cap 333 / torn 0 / corrupt 0 | full1: R1,R2,R3,R5,R6,P1,P2 PASS; R4 single-frame DSH-label capture transient → standalone R4 PASS ×2 (`results/20261231_step_9127_r4rerun4/5`); full2 discarded (host vLLM contention → QGA timeout/guest-agent wedge, environment only) |
+| 9128 | Phase B (`e047df7`): fb `SetEventOnCompletion` wait with timer-loop fallback + blt pipeline hysteresis and flush gating (`BltHysteresis`, `FbEventWait`) | `5ADB8A93EC87D34D64FFB0A43F99E864` | 126.30 / 126.06 | 1449.24 / 1430.02 | 23.94 / 26.07 | cap 323 / torn 0 / corrupt 0 | all 7 PASS (`results/20261231_step_9128_full1`, wall 1214.8 s; run with `--with-lowmem`) |
 
 - **Fixes:** B1 `RETIRE_DRAIN` serializes `retire_pending`/`purge_device`/
   `dealloc_deferred` (+ unit test); B2 `select_vgpu_adapter` closes every
@@ -666,5 +667,148 @@ INF/docs commit). Implements Phase A (#1/#2/#3) of the Rust perf options:
 - **Guest end state:** 9127 (`oem31.inf`), UMD `9FBCC62E…`, Venus `0310ABA6…`,
   KMD `151117E9…`, DXVK `FBCD7E8B…`/`07A07D32…`; DEV=OK/CM_PROB_NONE,
   GUARD=0, DWM running, RDP 3389 open; `pkg_9126` present.
+- **Tree clean on `vgpu3d.rs`**; `main` untouched at `52bbf7f`; not pushed;
+  `upstream/` untouched.
+
+## Step 9128 — Phase B fb event wait + blt pipeline hysteresis and flush gating
+
+Shipped `1.0.26361.9128` on branch `vgpu3d.rs` (code commit `e047df7` +
+release INF/docs commit). Implements Phase B (#4/#5) of the Rust perf
+options: `rust/vgpu3d-umd/src/fb.rs`, `blt.rs`, `os.rs`, `winapi.rs`,
+`config.rs`.
+
+- **#4 event-driven fence wait (`FbEventWait`, default on):** `fb_worker`
+  creates a per-worker auto-reset event (`os::AutoResetEvent` →
+  `CreateEventW`) and, after 8 `SwitchToThread()` yields with the fence
+  still pending, arms `ID3D11Fence::SetEventOnCompletion` (vtbl slot 9,
+  offset 72) then blocks in `WaitForSingleObject` for the remaining 2 s
+  deadline (clamped 1–2000 ms); short GPU copies finish on the spin path
+  and never arm. Any failure — `CreateEventW`, null vtbl slot (`E_FAIL`),
+  `SetEventOnCompletion` HRESULT, or `WaitForSingleObject` returning
+  neither `WAIT_OBJECT_0` nor `WAIT_TIMEOUT` — is logged once and flips
+  `use_event = false` permanently for that worker, returning to the
+  unchanged 9127 200 µs `WaitableTimer` + `SwitchToThread` loop. Kill
+  switch `FbEventWait=0` / `VGPU_FB_EVENT_WAIT=0`, logged at DLL load as
+  `vgpu: fb event wait off (timer loop)` (on: `vgpu: fb event wait on`).
+- **#5 blt pipelining hysteresis + gated early flush (`BltHysteresis`,
+  default on):** the fast-path threshold is unchanged (present gap
+  < 50 ms = QPF/20). A slow frame no longer hard-resets the run: within
+  250 ms (`QPF/4`) the fast run decays by 2 (`BLT_FAST_DECAY`), and a hard
+  reset only happens when the gap exceeds 250 ms (`BLT_IDLE_RESET_DIV`);
+  warmup drops from 8 to 3 frames (`BLT_FAST_WARMUP`). Early flush is now
+  gated on `pipelined && blt_early_flush()` (`blt.rs` exposes
+  `blt_pipelined()` / `blt_should_early_flush()` helpers), so one slow
+  frame no longer both drops the pipeline and forces an early flush. Kill
+  switch `BltHysteresis=0` / `VGPU_BLT_HYSTERESIS=0` restores exact 9127
+  behaviour (hard reset, warmup 8, old flush gate), logged as
+  `vgpu: blt pipeline hysteresis off (legacy reset)` (on:
+  `vgpu: blt pipeline hysteresis on`).
+- **Unit tests:** 63/63 `vgpu3d-umd` host tests pass (2 new: hysteresis
+  decay/idle-reset boundary and flush-gating matrix); clippy
+  windows-gnu `--all-targets -D warnings` clean; `SKIP_BUILD=1
+  build/rust_ci.sh` (desensitize + budget + tests) clean; `check_patches.sh`
+  → `patches ok`. Unsafe budget 54 files, workspace **439 blocks / 376
+  unsafe fns / 3 unsafe impls** (was 432 / 375 / 3; `fb.rs` +4 blocks
+  +1 fn, `os.rs` +3 blocks, generated ABI 2415/2459);
+  `docs/RUST-UNSAFE-AUDIT.md` regenerated.
+- **#5 A/B (guest `blt_hyst_probe`, RDP session tasks, host load 4–6,
+  `results/20261231_step_9128_ab/phaseb_ab.json`):**
+
+| trial | mode | frames | fps | p50 ms | p99 ms | blt wait µs | copy µs | gap µs |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| steady | hyst on | 3153 | **630.58** | **1.503** | **3.22** | **80.7** | 442.1 | **1081.3** |
+| steady | hyst off (9127) | 2714 | 542.77 | 1.630 | 4.965 | 141.4 | 479.4 | 1280.0 |
+| stall 70 ms/6 f, a / b | hyst on | 1379 / 1379 | 138.54 / 137.90 | 1.652 / 1.651 | 86.50 / 86.35 | 167.1 / 160.3 | 443.6 / 438.8 | 6643.8 / 6691.3 |
+| stall 70 ms/6 f, a / b | hyst off (9127) | 1349 / 1341 | 135.59 / 134.06 | 2.244 / 2.267 | 80.55 / 80.87 | 894.2 / 903.3 | 410.1 / 424.0 | 6099.1 / 6122.0 |
+
+  - Steady blt: **+16 % FPS** (630.6 vs 542.8), p50 −7.8 %, p99 −35 %,
+    blt `wait` −43 %, present gap −15 % (single run each → directional).
+  - Injected-stall blt (n=2 each, reproducible): p50 **−26 %** (1.65 vs
+    2.25 ms), fence `wait` **−82 %** (160–167 vs 894–903 µs), fps +2.9 %;
+    p99 +6 ms (on-mode keeps queuing through the stall instead of
+    dropping to one-frame cadence).
+- **#4 A/B (`Scanout=fb` fb-async path, DWM driven by a GDI/WinForms
+  animator with no D3D app, in-session DBWIN listener,
+  `results/20261231_step_9128_fbev_anim/fbev_anim.json`):** 2 on / 2 off
+  trials, ~68 fps DWM composition; DWM's own `vgpu: fb async stats`
+  captured in both modes with the load-time knob lines
+  (`fb event wait on` / `fb event wait off (timer loop)`) and
+  `fb presents asynchronous (3 slots, 1920x1080)`.
+
+| mode | trials | fb async frames | updated % | gpu µs | escape µs | dropped | DWM CPU s/s | DWM restarts |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| event wait on | 2 | 3600 | 4.3 | 1488.5 | 471.0 | 0 | 0.202 | 0 |
+| timer loop off (9127) | 2 | 3000 (1 trial lost to restart) | 3.6 | 1464.4 | 458.6 | 0 | 0.193 (1 valid trial) | 1 |
+
+  - Result: **neutral within noise** — fence-wait `gpu` +1.6 %, escape
+    +2.7 %, DWM CPU +4.8 % on (single valid off trial), updated % and
+    dropped (0) identical. The timer loop's 200 µs wakeups are a small
+    share of DWM CPU at 68 fps, so no guest-visible gain was measured;
+    event wait stays default-on because it is structurally cheaper (one
+    arm+wait instead of N×200 µs polls) and shows no regression. VMEXIT /
+    `kvm_stat` measurement was unavailable (no tool, `/sys/kernel/debug/kvm`
+    permission denied).
+  - Caveat (pre-existing, default-off mode): with forced
+    `Scanout=framebuffer copy`, DWM can crash in `dxvk_d3d11.dll`
+    (APPCRASH/0xc0000005) under **both** `FbEventWait` modes — the off
+    trial crashed (dwm.exe.5264, dxvk_d3d11.dll +0x43c2a2) while both on
+    trials were clean; probe-driven fb-mode sessions restarted DWM under
+    both modes. Default `Scanout=blob` (used by gates, RDP, vkcube) is
+    unaffected; fb copy remains experimental.
+- **Build/deploy:** UMD built in `vgpu3d-builder-rust` with
+  `VGPU_TRITON_SRC=out/triton-mesa-p4` → `out/umd3d-9128/vgpu_d3d11.dll`
+  **616,448 B**, md5 **`5ADB8A93EC87D34D64FFB0A43F99E864`**; export table
+  45 names (`Number in Export Address Table 0x2d`, count unchanged from
+  9127). Venus `0310ABA66CA4EC7A2E46E45B4183A046`, KMD
+  `151117E9319C8C44108554618F81588E`, DXVK unchanged. INF
+  `DriverVer=12/31/2026,1.0.26361.9128`; `pkg_9128` = `pkg_9127` + new
+  UMD/INF only, signed, installed as `oem32.inf`; `pkg_9127` (`oem31.inf`)
+  rollback. `tests/common.py` pins 9128 + UMD md5 `5ADB8A93…`.
+- **Gates (`results/20261231_step_9128_full1`, wall 1214.8 s, run with
+  `--with-lowmem`; all PASS):** R5 PASS (reset boot refused once with
+  guard=2, clean boot `17:53:40` dev=OK ver=1.0.26361.9128 guard=0,
+  LogonUI 1000=0); R1 PASS (`VER=1.0.26361.9128 DEV=OK/CM_PROB_NONE
+  TESTSIGN=True GUARD=0 dwm=1 md5_mismatch=0`); R4 PASS (frames=21,
+  nonblack 21/21, dsh_label_frames=2, dark 276–276, patterns 1, bad 0,
+  icon-only 19, edge 1, clock 1); P1 PASS (dwm 126.30/126.06, flip
+  1449.24/1430.02, fence p50 23.94/26.07 µs, zero crashes/TDR; suite wall
+  13.43/8.6 s; vs 9127 dwm 125.11/125.09, flip 1326.09/1350.90, fence
+  23.29/22.94); P2 PASS (modes 5, supported cap 323, torn 0, ratio 0.0 %,
+  corrupt 0, legacy blt 18/76 = 23.7 % known-expected); R3 PASS (runs 3,
+  rendered 24/24, explorer 72/72, app_crashes 0, dwm_restarts 0, tdr 0,
+  1 stale WER re-queue); R2 PASS (App 1000/1001 since boot 0, stale_wer 5,
+  TDR 4101 0, System 2004 0, bugcheck 1001 0, new_dumps 0; newest dump
+  dwm.exe.10380.dmp @17:30:44 is from a pre-boot A/B session and
+  classified stale; boot unchanged 17:53:40.5); R6 PASS (rc=0 wall 99 s,
+  dev=OK ver=1.0.26361.9128, tdr=0 bugcheck=0 driver_crashes=0,
+  shell_oom_events=2, sys2004=1, stale_wer=0, new_dumps [],
+  commit_free 48,485 MB).
+  Environment note: one earlier A/B script (`phaseb_ab2`) wedged QGA
+  under host load (~5–8); `virsh reset` left the domain stopped, a
+  `virsh start` + QGA ping loop recovered it; no driver/TDR/crash events
+  attributed to the build and the subsequent full bundle was clean.
+- **RDP multi-resolution + ODS audit (`results/20261231_step_9128_rdp_vis`):**
+  1920x1080 → 1920x1129 → 1920x1080 with `+dynamic-resolution /gfx`;
+  non-black **100.0 %** all three cycles (means 220.07 / 224.79 /
+  229.44), client alive each; post-state `GUARD=0 DEV=OK
+  PROB=CM_PROB_NONE DWM=2`, logoff 2/3, foreign `[]`. ODS
+  `ods_ct_9128.log` 453 lines: **0** `adapter re-enum`, **0** `reopen`,
+  0 `D3DKMTQueryResourceInfo failed`, 0 `OpenResource failed`, 0 `share
+  handle private data`; 25 cross-session QRI misses all resolved via
+  Venus handle. `sharetest` cross-process shared texture PASS (pixels
+  B=bf G=80 R=40 A=ff, child exit 0).
+- **vkcube (`results/20261231_step_9128_vk`, 1000 frames 1280x720,
+  `vk_bench`, pm0/pm1):** pm0 **735.6 FPS** (span 1.358 s), pm1 **823.3
+  FPS** (span 1.213 s); present p50/p95/p99 pm0 1058.3/2883.9/6295.0 µs,
+  pm1 1014.2/1596.7/2104.2 µs. vs 9127 695.8 / 719.8 FPS (host load
+  differed; directional only, not a controlled A/B).
+- **Rollback:** `BltHysteresis=0` / `VGPU_BLT_HYSTERESIS=0` (9127 blt
+  pipeline/flush behaviour), `FbEventWait=0` / `VGPU_FB_EVENT_WAIT=0`
+  (9127 waitable-timer loop; runtime fallback also automatic on any
+  failure), `BltNtStore=0`, `Scanout=blob` (default); `pkg_9127`
+  (`oem31.inf`) is the rollback package.
+- **Guest end state:** 9128 (`oem32.inf`), UMD `5ADB8A93…` (616,448 B),
+  Venus `0310ABA6…`, KMD `151117E9…`; DEV=OK/CM_PROB_NONE, GUARD=0, DWM
+  running, RDP 3389 open; `pkg_9127` (`oem31.inf`) and `pkg_9126` present.
 - **Tree clean on `vgpu3d.rs`**; `main` untouched at `52bbf7f`; not pushed;
   `upstream/` untouched.

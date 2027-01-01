@@ -1,7 +1,8 @@
 //! RAII Win32 handles and stack-buffered registry/environment reads.
 //!
-//! `OwnedHandle` closes its handle on `Drop`; `WaitableTimer` and
-//! `ThreadHandle` wrap the two handle types the framebuffer presenter owns.
+//! `OwnedHandle` closes its handle on `Drop`; `WaitableTimer`,
+//! `AutoResetEvent` and `ThreadHandle` wrap the handle types the framebuffer
+//! presenter owns.
 //! `reg_dword`, `reg_sz` and `getenv_a` write into fixed stack buffers from
 //! `const N` so the common config path performs zero heap allocations.
 
@@ -108,6 +109,58 @@ impl WaitableTimer {
         {
             let _ = self.0.as_raw();
             false
+        }
+    }
+}
+
+/// Auto-reset Windows event owning its handle; used by the framebuffer worker
+/// to sleep until a fence `SetEventOnCompletion` signals completion.
+pub struct AutoResetEvent(OwnedHandle);
+
+impl AutoResetEvent {
+    /// Creates an unnamed auto-reset event, initially non-signalled, or `None`
+    /// on failure.
+    pub fn new() -> Option<Self> {
+        #[cfg(target_os = "windows")]
+        {
+            // SAFETY: null attributes/name, manual-reset off (auto-reset) and
+            // non-signalled initial state; the returned handle is checked by
+            // `OwnedHandle::from_raw`.
+            let handle = unsafe {
+                winapi::CreateEventW(
+                    core::ptr::null_mut(),
+                    0, // manual reset off: auto-reset event
+                    0, // initial state: non-signalled
+                    core::ptr::null(),
+                )
+            };
+            // SAFETY: a fresh event handle from CreateEventW is owned by us.
+            unsafe { OwnedHandle::from_raw(handle) }.map(Self)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            None
+        }
+    }
+
+    /// Raw Win32 event handle for `SetEventOnCompletion`.
+    pub fn as_raw(&self) -> winapi::HANDLE {
+        self.0.as_raw()
+    }
+
+    /// Blocks until the event is signalled or `ms` milliseconds elapse; returns
+    /// the `WaitForSingleObject` result (`WAIT_OBJECT_0` / `WAIT_TIMEOUT` / ...).
+    pub fn wait_ms(&self, _ms: u32) -> u32 {
+        #[cfg(target_os = "windows")]
+        {
+            // SAFETY: `self.0` is a valid event handle and `ms` is a bounded ms
+            // timeout.
+            unsafe { winapi::WaitForSingleObject(self.0.as_raw(), _ms) }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = self.0.as_raw();
+            winapi::WAIT_FAILED
         }
     }
 }

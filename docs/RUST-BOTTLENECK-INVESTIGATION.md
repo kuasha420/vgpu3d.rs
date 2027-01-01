@@ -225,3 +225,55 @@ Phase A (#1/#2/#3) of `rust-perf-options.md` is implemented in
   719.8 FPS (P4 gains retained). Detailed tables in
   `docs/RUST-PARITY-REPORT.md` (Step 9127) and `docs/RUST-BOTTLENECK-BENCH.md`
   (Phase A kernels).
+
+## Phase B fb event wait + blt hysteresis — shipped as 1.0.26361.9128
+
+Phase B (#4/#5) of `rust-perf-options.md` is implemented in
+`fb.rs`/`blt.rs`/`os.rs`/`winapi.rs`/`config.rs` (code commit `e047df7`;
+INF/docs release commit), shipped as `1.0.26361.9128` (oem32.inf):
+
+- **#4 event-driven fence wait (`FbEventWait`, default on):** `fb_worker`
+  creates a per-worker auto-reset event, spins 8 `SwitchToThread()` yields,
+  then arms `ID3D11Fence::SetEventOnCompletion` (slot 9, offset 72) and
+  blocks in `WaitForSingleObject` (2 s deadline clamp); any error on
+  event creation, arming, or waiting logs once and permanently reverts
+  that worker to the 9127 200 µs waitable-timer loop. A/B on `Scanout=fb`
+  fb-async DWM (GDI animator, ~68 fps, 2 on / 2 off, in-session DBWIN):
+  neutral within noise — `fb async stats` gpu 1488.5 vs 1464.4 µs,
+  escape 471.0 vs 458.6 µs, DWM CPU 0.202 vs 0.193 s/s (1 valid off
+  trial), dropped 0 both, updated 4.3 vs 3.6 %; kept default-on
+  (structurally one arm+wait vs N×200 µs polls, no regression). VMEXIT /
+  kvm_stat unavailable.
+- **#5 blt pipelining hysteresis + gated early flush (`BltHysteresis` /
+  `VGPU_BLT_HYSTERESIS`, default on):** decay fast run by 2 on a slow
+  frame within 250 ms, hard reset only when idle > 250 ms, warmup 8→3,
+  early flush gated on `pipelined && blt_early_flush()`; `BltHysteresis=0`
+  restores exact 9127 behaviour. Guest `blt_hyst_probe` A/B: steady
+  630.6 vs 542.8 FPS (+16.2 %), p50 1.503 vs 1.630 ms, p99 3.22 vs 4.965
+  ms, blt wait 80.7 vs 141.4 µs; injected 70 ms stall (n=2 each) p50
+  1.652/1.651 vs 2.244/2.267 ms (−26 %), fence wait 167.1/160.3 vs
+  894.2/903.3 µs (−82 %), fps 138.54/137.90 vs 135.59/134.06, p99
+  86.50/86.35 vs 80.55/80.87 ms.
+- **Verification:** 63/63 host unit tests (2 new), clippy
+  `--all-targets -D warnings` clean, `SKIP_BUILD=1 build/rust_ci.sh`
+  clean, unsafe budget/audit regenerated (54 files, 439 blocks / 376
+  unsafe fns / 3 impls, was 432/375/3; generated ABI 2415/2459),
+  `check_patches.sh` ok. `results/20261231_step_9128_full1` (wall 1214.8 s,
+  `--with-lowmem`): all 7 gates PASS — P1 dwm 126.30/126.06, flip
+  1449.24/1430.02, fence 23.94/26.07 µs; P2 supported torn 0 / corrupt 0
+  (cap 323, legacy blt 18/76 known-expected); R3 24/24 + 72/72, 0
+  crashes/restarts/TDR; R4 21/21 non-black; R5 clean boot 17:53:40
+  guard=0; R2/R6 clean. RDP multi-res 100.0 % non-black ×3 (means
+  220.07/224.79/229.44), ODS 453 lines 0 re-enum / 0 reopen / 25 QRI via
+  Venus handle, `sharetest` PASS; vkcube pm0 735.6 / pm1 823.3 FPS
+  (vs 9127 695.8/719.8, host load differed → directional). Detailed
+  tables in `docs/RUST-PARITY-REPORT.md` (Step 9128) and
+  `docs/RUST-BOTTLENECK-BENCH.md` (Phase B).
+- **Caveat:** forced `Scanout=framebuffer copy` (non-default) shows
+  pre-existing DWM `dxvk_d3d11.dll` APPCRASH under both `FbEventWait`
+  modes; default `Scanout=blob` path unaffected.
+- **Rollback:** `BltHysteresis=0`, `FbEventWait=0`, `BltNtStore=0`,
+  `Scanout=blob`; `pkg_9127` (`oem31.inf`). Release notes: UMD 616,448 B
+  md5 `5ADB8A93EC87D34D64FFB0A43F99E864`, 45 exports; `pkg_9128` signed,
+  installed as `oem32.inf`; guest green on 9128, tree clean on
+  `vgpu3d.rs`, not pushed.

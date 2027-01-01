@@ -760,3 +760,54 @@ release INF/docs commit). Summary:
   C (#6/#7 dirty rects), Phase D (#10 target-cpu, #9, #11, #8); P5 true-flip,
   48 h soak (skipped), push/archive (not done; `main` `52bbf7f` untouched,
   `upstream/` untouched).
+
+## Stage 10 (follow-on) — Phase B fb event wait + blt pipeline hysteresis shipped as `1.0.26361.9128`
+
+Phase B (#4/#5) of `rust-perf-options.md` is implemented, measured, and
+shipped as `1.0.26361.9128` on branch `vgpu3d.rs` (code commit `e047df7`,
+release INF/docs commit). Summary:
+
+- #4: `fb_worker` arms `ID3D11Fence::SetEventOnCompletion` (vtbl slot 9) on
+  a per-worker auto-reset event after 8 `SwitchToThread()` yields and blocks
+  in `WaitForSingleObject` (remaining 2 s deadline); any failure falls back
+  permanently to the 9127 200 µs waitable-timer loop, logged once. Knobs
+  `FbEventWait` / `VGPU_FB_EVENT_WAIT` (default 1). A/B on the `Scanout=fb`
+  fb-async DWM path (DWM driven by a GDI animator, ~68 fps, 2 on / 2 off):
+  neutral within noise — `fb async stats` gpu 1488 vs 1464 µs, escape 471
+  vs 459 µs, DWM CPU 0.202 vs 0.193 s/s (1 valid off trial), dropped 0
+  both; kept default-on (no regression, structurally fewer wakeups).
+  VMEXIT/kvm_stat unavailable (tool absent, debugfs denied).
+- #5: blt pipelining hysteresis — a slow frame within 250 ms decays the fast
+  run by 2 instead of resetting, hard reset only when idle > 250 ms, warmup
+  8→3; early flush gated on `pipelined && blt_early_flush()`. Knobs
+  `BltHysteresis` / `VGPU_BLT_HYSTERESIS` (default 1; 0 = exact 9127
+  behaviour). Guest `blt_hyst_probe` A/B (host load 4–6): steady 630.6 vs
+  542.8 FPS (+16 %), p50 1.503 vs 1.630 ms, p99 3.22 vs 4.965 ms, blt wait
+  80.7 vs 141.4 µs; injected 70 ms stall (n=2 each) p50 1.65 vs 2.25 ms
+  (−26 %), fence wait 160–167 vs 894–903 µs (−82 %), fps 138.5/137.9 vs
+  135.6/134.1, p99 86.5 vs 80.7 ms.
+- Tests: 63/63 host `vgpu3d-umd`; clippy windows-gnu `--all-targets -D
+  warnings` clean; `SKIP_BUILD=1 build/rust_ci.sh` clean; unsafe budget
+  regenerated (54 files, 439 blocks / 376 unsafe fns / 3 impls; `fb.rs`
+  +4/+1, `os.rs` +3); `check_patches.sh` → `patches ok`.
+- Build/deploy: UMD `out/umd3d-9128/vgpu_d3d11.dll` 616,448 B md5
+  `5ADB8A93EC87D34D64FFB0A43F99E864`, 45 exports; Venus `0310ABA6…`, KMD
+  `151117E9…`, DXVK unchanged; INF `DriverVer=12/31/2026,1.0.26361.9128`,
+  `pkg_9128` = `pkg_9127` + UMD/INF, signed, installed as `oem32.inf`;
+  `pkg_9127` (`oem31.inf`) rollback; `tests/common.py` pins 9128 + md5.
+- Gates: `results/20261231_step_9128_full1` (wall 1214.8 s, `--with-lowmem`)
+  all 7 PASS — R1/R4/R5/R6 + P1 dwm 126.30/126.06, flip 1449.24/1430.02,
+  fence p50 23.94/26.07 µs (vs 9127 125.11/125.09, 1326.09/1350.90,
+  23.29/22.94); P2 supported torn 0 / corrupt 0 (cap 323, legacy blt
+  18/76 known-expected); R3 24/24 + 72/72, 0 crashes/restarts/TDR.
+  RDP multi-res 100.0 % non-black ×3 (means 220.07/224.79/229.44), ODS
+  453 lines 0 adapter re-enum / 0 reopen / 25 QRI resolved via Venus
+  handle, `sharetest` PASS. vkcube pm0 735.6 / pm1 823.3 FPS (vs 9127
+  695.8/719.8; host load differed → directional).
+- Caveat: forced `Scanout=framebuffer copy` (non-default) shows
+  pre-existing DWM `dxvk_d3d11.dll` APPCRASH under both `FbEventWait`
+  modes (off trial crashed dwm.exe.5264 +0x43c2a2; on trials clean);
+  default `Scanout=blob` unaffected.
+- Remaining: Phase C (#6/#7 dirty rects), Phase D (#10 target-cpu, #9,
+  #11, #8); P5 true-flip, 48 h soak (skipped), push/archive (not done;
+  `main` `52bbf7f` untouched, `upstream/` untouched).
