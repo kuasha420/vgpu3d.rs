@@ -1,8 +1,7 @@
-diff --git a/src/virtio/neptune/triton/triton.h b/src/virtio/neptune/triton/triton.h
-index a997d05..07c772c 100644
---- a/src/virtio/neptune/triton/triton.h
-+++ b/src/virtio/neptune/triton/triton.h
-@@ -349,6 +349,11 @@ typedef struct TRITON_RESOURCE {
+diff -ruN '--exclude=subprojects' '--exclude=__pycache__' a/src/virtio/neptune/triton/triton.h b/src/virtio/neptune/triton/triton.h
+--- a/src/virtio/neptune/triton/triton.h	2026-12-31 19:17:44.006106506 -0800
++++ b/src/virtio/neptune/triton/triton.h	2026-12-31 19:17:44.006808572 -0800
+@@ -349,6 +349,11 @@
      /* TRUE when the resource is shared (creator) or opened (consumer). */
      BOOL                   IsShared;
  
@@ -14,11 +13,10 @@ index a997d05..07c772c 100644
      /* Consumer-side import rig: WDDM handles of the transport-device
       * TYPE_IMPORT allocation that keeps the blob attached to this
       * process's transport context (0 when not a consumer). */
-diff --git a/src/virtio/neptune/triton/tritonResource.c b/src/virtio/neptune/triton/tritonResource.c
-index b8efcbe..4848bd2 100644
---- a/src/virtio/neptune/triton/tritonResource.c
-+++ b/src/virtio/neptune/triton/tritonResource.c
-@@ -117,6 +117,74 @@ tritonBuildInitData(const D3D11DDIARG_CREATERESOURCE *a, BOOL *pOom)
+diff -ruN '--exclude=subprojects' '--exclude=__pycache__' a/src/virtio/neptune/triton/tritonResource.c b/src/virtio/neptune/triton/tritonResource.c
+--- a/src/virtio/neptune/triton/tritonResource.c	2026-12-31 19:17:44.006285181 -0800
++++ b/src/virtio/neptune/triton/tritonResource.c	2027-01-01 01:11:44.172630071 -0800
+@@ -117,6 +117,74 @@
      return p;
  }
  
@@ -93,7 +91,7 @@ index b8efcbe..4848bd2 100644
  /* Exporter side of the shared/presentable texture plumbing.  The host
   * texture r->pResource was created with exportable (dmabuf) storage; stage
   * its export as this context's pending blob and create the shared KM
-@@ -157,6 +225,10 @@ tritonRegisterSharedBlob(PTRITON_DEVICE pD, PTRITON_RESOURCE r,
+@@ -157,6 +225,10 @@
      if (!tritonKmFillSharedExchange(&ax, pTex, &d, primary))
          return FALSE;
  
@@ -104,7 +102,7 @@ index b8efcbe..4848bd2 100644
      D3DDDI_ALLOCATIONINFO2 ai;
      memset(&ai, 0, sizeof(ai));
      ai.pPrivateDriverData    = &ax;
-@@ -234,6 +306,7 @@ tritonCreateResource(D3D10DDI_HDEVICE hDevice,
+@@ -240,6 +312,7 @@
      r->hKMAllocation    = 0;
      r->hKMAllocResource = NULL;
      r->IsShared         = FALSE;
@@ -112,7 +110,85 @@ index b8efcbe..4848bd2 100644
      r->hImportAlloc     = 0;
      r->hImportResKmt    = 0;
  
-@@ -524,6 +597,11 @@ tritonCreateResource(D3D10DDI_HDEVICE hDevice,
+@@ -261,8 +334,7 @@
+      * present time (tritonResourceSyncPresentCompanion). */
+     const BOOL is2D = !r->IsPresentable &&
+                       pArgs->ResourceDimension == D3D10DDIRESOURCE_TEXTURE2D;
+-    const BOOL presentOnly = is2D &&
+-        (pArgs->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) == 0 &&
++    const BOOL presentBuffer = is2D &&
+         (pArgs->BindFlags & D3D10_DDI_BIND_PRESENT) != 0;
+     const BOOL exportableShape = pArgs->MipLevels <= 1 &&
+                                  pArgs->ArraySize <= 1 &&
+@@ -278,15 +350,21 @@
+      * LinearBackbuffer): then the present-only back buffer itself is the
+      * shared LINEAR texture and the companion (plus its per-present GPU copy
+      * in tritonResourceSyncPresentCompanion) is removed.  Multisampled or
+-     * multi-mip/slice back buffers keep the companion (host export shape). */
+-    BOOL isShared = is2D &&
+-                    (pArgs->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) != 0;
+-    const BOOL linearBackbuffer = presentOnly && exportableShape &&
+-                                  vgpuHostCanRenderLinear(pD);
+-    const BOOL needCompanion = presentOnly && !linearBackbuffer;
+-    if (linearBackbuffer)
+-       isShared = TRUE;
++     * multi-mip/slice back buffers keep the companion (host export shape).
++     * The rule keys on BIND_PRESENT alone, not on MISC_SHARED: DXGI sets
++     * MISC_SHARED on FLIP_DISCARD back buffers, and rendering into their
++     * LINEAR storage with an optimal depth-stencil attachment faults the
++     * NVIDIA host channel (Xid 69, class ce97, offset 0x274). */
++    const BOOL canRenderLinear = vgpuHostCanRenderLinear(pD);
++    const BOOL linearBackbuffer = presentBuffer && exportableShape &&
++                                  canRenderLinear;
++    const BOOL needCompanion = presentBuffer && !linearBackbuffer;
++    BOOL isShared = linearBackbuffer ||
++                    (is2D && !presentBuffer &&
++                     (pArgs->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) != 0);
+ #else
++    const BOOL presentOnly = presentBuffer &&
++        (pArgs->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) == 0;
+     BOOL isShared = is2D &&
+                     ((pArgs->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) != 0 ||
+                      (presentOnly && exportableShape));
+@@ -372,13 +450,14 @@
+             return;
+         }
+ #ifdef VGPU_DXVK_INPROC
+-        /* vgpu: the app must not render into the pitch-linear primary itself: NVIDIA cannot use
+-         * linear colour targets in every configuration (Unigine Heaven/Superposition in exclusive
+-         * fullscreen hung the host GPU channel on their first frame, no host error).  With the
+-         * framebuffer-copy scanout nothing reads the primary's dma-buf, so the app renders into
+-         * optimal private storage and the linear primary only keeps the KM allocation (flips,
+-         * blob scanout through the present companion sync). */
+-        if (!vgpuBlobScanout()) {
++        /* vgpu: with the framebuffer-copy scanout nothing reads the primary's dma-buf,
++         * so the app renders into optimal private storage and the linear primary only
++         * keeps the KM allocation (flips, blob scanout through the present companion
++         * sync).  Under blob scanout the primary IS the RDP scanout surface, so keep
++         * the same split on hosts that cannot render into LINEAR (NVIDIA): the app
++         * renders into optimal private storage and the LINEAR blob is filled by the
++         * present companion copy. */
++        if (!vgpuBlobScanout() || !vgpuHostCanRenderLinear(pD)) {
+             D3D11_USAGE pu;
+             UINT pcpu, pbind, pmisc;
+             tritonTranslateUsage(pArgs, &pu, &pcpu, &pbind, &pmisc);
+@@ -403,6 +482,15 @@
+     UINT cpuAccess, bind, misc;
+     tritonTranslateUsage(pArgs, &usage, &cpuAccess, &bind, &misc);
+ 
++    /* vgpu: a present back buffer that keeps its own optimal storage must not
++     * be exportable -- an exportable texture is rewritten to LINEAR by Venus
++     * and drawing into it with a depth-stencil attachment faults NVIDIA
++     * (Xid 69).  Present goes through the shared companion instead. */
++    if (needCompanion)
++        misc &= ~(UINT)(D3D11_RESOURCE_MISC_SHARED |
++                        D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX |
++                        D3D11_RESOURCE_MISC_SHARED_NTHANDLE);
++
+     /* Cross-process sharing is carried by the virtio res_id bound to the KM
+      * allocation, not by Win32 shared handles: keep MISC_SHARED so the host
+      * backs the texture with exportable memory, and guarantee consumers (DWM
+@@ -530,6 +618,11 @@
          if (!tritonRegisterSharedBlob(pD, r, r->pResource, (UINT)usage, bind,
                                        cpuAccess, misc, r->Format, FALSE))
              TR_LOG("shared: registration failed; texture stays process-local");
@@ -124,11 +200,10 @@ index b8efcbe..4848bd2 100644
      } else if (needCompanion) {
          D3D11_TEXTURE2D_DESC cd = {};
          cd.Width            = r->Width;
-diff --git a/src/vulkan/wsi/wsi_common.c b/src/vulkan/wsi/wsi_common.c
-index 1a43a7e..7fac98b 100644
---- a/src/vulkan/wsi/wsi_common.c
-+++ b/src/vulkan/wsi/wsi_common.c
-@@ -418,6 +418,9 @@ get_blit_type(const struct wsi_device *wsi,
+diff -ruN '--exclude=subprojects' '--exclude=__pycache__' a/src/vulkan/wsi/wsi_common.c b/src/vulkan/wsi/wsi_common.c
+--- a/src/vulkan/wsi/wsi_common.c	2026-12-31 00:19:57.411647968 -0800
++++ b/src/vulkan/wsi/wsi_common.c	2026-12-31 08:36:07.679321905 -0800
+@@ -418,6 +418,9 @@
           container_of(params, const struct wsi_dxgi_image_params, base);
        return wsi_dxgi_image_needs_blit(wsi, dxgi_params, device);
     }
@@ -138,7 +213,7 @@ index 1a43a7e..7fac98b 100644
  #endif
  #if defined(VK_USE_PLATFORM_METAL_EXT)
     case WSI_IMAGE_TYPE_METAL: {
-@@ -467,6 +470,11 @@ configure_image(const struct wsi_swapchain *chain,
+@@ -467,6 +470,11 @@
           container_of(params, const struct wsi_dxgi_image_params, base);
        return wsi_dxgi_configure_image(chain, pCreateInfo, dxgi_params, info);
     }
@@ -150,7 +225,7 @@ index 1a43a7e..7fac98b 100644
  #endif
  #if defined(VK_USE_PLATFORM_METAL_EXT)
     case WSI_IMAGE_TYPE_METAL: {
-@@ -1821,6 +1829,8 @@ wsi_GetSwapchainImagesKHR(VkDevice device,
+@@ -1821,6 +1829,8 @@
  {
     MESA_TRACE_FUNC();
     VK_FROM_HANDLE(wsi_swapchain, swapchain, _swapchain);
@@ -159,11 +234,10 @@ index 1a43a7e..7fac98b 100644
     VK_OUTARRAY_MAKE_TYPED(VkImage, images, pSwapchainImages, pSwapchainImageCount);
  
     for (uint32_t i = 0; i < swapchain->image_count; i++) {
-diff --git a/src/vulkan/wsi/wsi_common_private.h b/src/vulkan/wsi/wsi_common_private.h
-index 0b90eac..0b8ade5 100644
---- a/src/vulkan/wsi/wsi_common_private.h
-+++ b/src/vulkan/wsi/wsi_common_private.h
-@@ -49,6 +49,9 @@ enum wsi_image_type {
+diff -ruN '--exclude=subprojects' '--exclude=__pycache__' a/src/vulkan/wsi/wsi_common_private.h b/src/vulkan/wsi/wsi_common_private.h
+--- a/src/vulkan/wsi/wsi_common_private.h	2026-11-16 18:50:37.000000000 -0800
++++ b/src/vulkan/wsi/wsi_common_private.h	2026-12-31 08:36:07.679435708 -0800
+@@ -49,6 +49,9 @@
     WSI_IMAGE_TYPE_DRM,
     WSI_IMAGE_TYPE_DXGI,
     WSI_IMAGE_TYPE_METAL,
@@ -173,7 +247,7 @@ index 0b90eac..0b8ade5 100644
  };
  
  struct wsi_base_image_params {
-@@ -78,6 +81,10 @@ struct wsi_dxgi_image_params {
+@@ -78,6 +81,10 @@
     bool storage_image;
  };
  
@@ -184,7 +258,7 @@ index 0b90eac..0b8ade5 100644
  typedef uint32_t (*wsi_memory_type_select_cb)(const struct wsi_device *wsi,
                                                uint32_t type_bits);
  
-@@ -391,6 +398,12 @@ wsi_dxgi_configure_image(const struct wsi_swapchain *chain,
+@@ -391,6 +398,12 @@
                           const struct wsi_dxgi_image_params *params,
                           struct wsi_image_info *info);
  
@@ -197,11 +271,10 @@ index 0b90eac..0b8ade5 100644
  bool
  wsi_cpu_image_needs_buffer_blit(const struct wsi_device *wsi,
                                  const struct wsi_cpu_image_params *params);
-diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win32.cpp
-index 20ce630..1e5c6c1 100644
---- a/src/vulkan/wsi/wsi_common_win32.cpp
-+++ b/src/vulkan/wsi/wsi_common_win32.cpp
-@@ -133,6 +133,12 @@ struct wsi_win32_swapchain {
+diff -ruN '--exclude=subprojects' '--exclude=__pycache__' a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win32.cpp
+--- a/src/vulkan/wsi/wsi_common_win32.cpp	2026-12-31 00:19:57.411682072 -0800
++++ b/src/vulkan/wsi/wsi_common_win32.cpp	2026-12-31 08:57:04.590502510 -0800
+@@ -133,6 +133,12 @@
        /* cached copy of the frame, see wsi_win32_queue_present_d3d11 */
        void *staging;
        size_t staging_size;
@@ -214,7 +287,7 @@ index 20ce630..1e5c6c1 100644
     } d3d11;
     struct wsi_win32_image     images[0];
  };
-@@ -571,7 +577,7 @@ wsi_win32_image_init(VkDevice device_h,
+@@ -571,7 +577,7 @@
     chain->wnd = win32_surface->hwnd;
     image->chain = chain;
  
@@ -223,7 +296,7 @@ index 20ce630..1e5c6c1 100644
        return VK_SUCCESS;
  
     chain->chain_dc = GetDC(chain->wnd);
-@@ -624,6 +630,156 @@ wsi_win32_sw_dxgi_enabled(void)
+@@ -624,6 +630,156 @@
     return true;
  }
  
@@ -380,7 +453,7 @@ index 20ce630..1e5c6c1 100644
  static void
  wsi_win32_swapchain_finish_d3d11(struct wsi_win32_swapchain *chain)
  {
-@@ -657,27 +813,25 @@ wsi_win32_swapchain_init_d3d11(struct wsi_win32_swapchain *chain,
+@@ -657,27 +813,25 @@
         create_info->imageFormat != VK_FORMAT_B8G8R8A8_SRGB)
        return;
  
@@ -425,7 +498,7 @@ index 20ce630..1e5c6c1 100644
  
     /* System32 only: an app-local d3d11.dll (DXVK) must not be picked up */
     HMODULE d3d11_mod =
-@@ -727,7 +881,7 @@ wsi_win32_swapchain_init_d3d11(struct wsi_win32_swapchain *chain,
+@@ -727,7 +881,7 @@
        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
        desc.SampleDesc.Count = 1;
        desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
@@ -434,7 +507,7 @@ index 20ce630..1e5c6c1 100644
        desc.Scaling = DXGI_SCALING_STRETCH;
        desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
        desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
-@@ -742,6 +896,8 @@ wsi_win32_swapchain_init_d3d11(struct wsi_win32_swapchain *chain,
+@@ -742,6 +896,8 @@
           goto fail;
     }
  
@@ -443,7 +516,7 @@ index 20ce630..1e5c6c1 100644
     chain->surface->d3d11_owner = chain;
     return;
  
-@@ -753,8 +909,51 @@ static VkResult
+@@ -753,8 +909,51 @@
  wsi_win32_queue_present_d3d11(struct wsi_win32_swapchain *chain,
                                struct wsi_win32_image *image)
  {
@@ -496,7 +569,7 @@ index 20ce630..1e5c6c1 100644
     if (SUCCEEDED(hr)) {
        /* vgpu: on hosts whose Vulkan driver exports device memory uncached the
         * image is mapped write-combined, and UpdateSubresource would read it
-@@ -780,13 +979,6 @@ wsi_win32_queue_present_d3d11(struct wsi_win32_swapchain *chain,
+@@ -780,13 +979,6 @@
        chain->d3d11.ctx->UpdateSubresource(back, 0, NULL, src,
                                            image->base.row_pitches[0], 0);
        back->Release();
@@ -510,7 +583,7 @@ index 20ce630..1e5c6c1 100644
        hr = chain->d3d11.sc->Present(fifo ? 1 : 0, flags);
     }
  
-@@ -833,7 +1025,8 @@ wsi_win32_swapchain_destroy(struct wsi_swapchain *drv_chain,
+@@ -833,7 +1025,8 @@
     for (uint32_t i = 0; i < chain->base.image_count; i++)
        wsi_win32_image_finish(chain, allocator, &chain->images[i]);
  
@@ -520,7 +593,7 @@ index 20ce630..1e5c6c1 100644
  
     if (chain->surface->current_swapchain == chain)
        chain->surface->current_swapchain = NULL;
-@@ -891,6 +1084,16 @@ wsi_win32_acquire_next_image(struct wsi_swapchain *drv_chain,
+@@ -891,6 +1084,16 @@
     if (chain->status != VK_SUCCESS)
        return chain->status;
  
@@ -537,7 +610,7 @@ index 20ce630..1e5c6c1 100644
     for (uint32_t i = 0; i < chain->base.image_count; i++) {
        if (chain->images[i].state == WSI_IMAGE_IDLE) {
           *image_index = i;
-@@ -970,6 +1173,27 @@ wsi_win32_queue_present_dxgi(struct wsi_win32_swapchain *chain,
+@@ -970,6 +1173,27 @@
     return VK_SUCCESS;
  }
  
@@ -565,7 +638,7 @@ index 20ce630..1e5c6c1 100644
  static VkResult
  wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
                          uint32_t image_index,
-@@ -1007,6 +1231,7 @@ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
+@@ -1007,6 +1231,7 @@
        dptr += image->sw.bmp_row_pitch;
        ptr += image->base.row_pitches[0];
     }
@@ -573,7 +646,7 @@ index 20ce630..1e5c6c1 100644
     if (!StretchBlt(chain->chain_dc, 0, 0, chain->extent.width, chain->extent.height, image->sw.dc, 0, 0, chain->extent.width, chain->extent.height, SRCCOPY))
        chain->status = VK_ERROR_MEMORY_MAP_FAILED;
  
-@@ -1090,13 +1315,15 @@ wsi_win32_surface_create_swapchain_dxgi(
+@@ -1090,13 +1315,15 @@
  }
  
  static VkResult
@@ -591,7 +664,7 @@ index 20ce630..1e5c6c1 100644
  {
     wsi_win32_surface *surface = (wsi_win32_surface *)icd_surface;
     struct wsi_win32 *wsi =
-@@ -1122,17 +1349,57 @@ wsi_win32_surface_create_swapchain(
+@@ -1122,17 +1349,57 @@
     struct wsi_cpu_image_params cpu_image_params = {
        { WSI_IMAGE_TYPE_CPU },
     };
@@ -650,7 +723,7 @@ index 20ce630..1e5c6c1 100644
        vk_free(allocator, chain);
        return result;
     }
-@@ -1166,7 +1433,7 @@ wsi_win32_surface_create_swapchain(
+@@ -1166,7 +1433,7 @@
        chain->base.image_count++;
     }
  
@@ -659,7 +732,7 @@ index 20ce630..1e5c6c1 100644
        wsi_win32_swapchain_init_d3d11(chain, create_info, chain->wnd);
  
     *swapchain_out = &chain->base;
-@@ -1183,6 +1450,29 @@ fail:
+@@ -1183,6 +1450,29 @@
     return result;
  }
  

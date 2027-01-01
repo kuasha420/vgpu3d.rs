@@ -46,10 +46,10 @@ pub struct VgpuConfig {
     pub blt_pipeline: u32,
     /// `BltEarlyFlush` (REG_DWORD, default 1).
     pub blt_early_flush: bool,
-    /// `BltHysteresis` (REG_DWORD, default 1): decay the blt fast-frame run by
-    /// 2 on one slow frame (hard reset only after >250 ms idle), lower the
-    /// warmup to 3 frames, and gate the early flush on `pipelined`. 0 restores
-    /// the pre-9128 hard reset (warmup 8) and unconditional early flush.
+    /// `BltHysteresis` (REG_DWORD, default 0): decay the blt fast-frame run by
+    /// 2 on one slow frame (hard reset only after >250 ms idle) instead of
+    /// resetting to zero.  The warmup stays 8 and a slow current present is
+    /// never pipelined. 0 is the pre-9128 conservative gate.
     pub blt_hysteresis: bool,
     /// `BltPersistentMap` (REG_DWORD, default 1).
     pub blt_persistent_map: bool,
@@ -103,7 +103,7 @@ impl VgpuConfig {
             scanout_override: None,
             blt_pipeline: 2,
             blt_early_flush: true,
-            blt_hysteresis: true,
+            blt_hysteresis: false,
             blt_persistent_map: true,
             blt_avx2: true,
             blt_nt_store: BLT_NT_STORE_DEFAULT,
@@ -238,7 +238,7 @@ fn load() -> VgpuConfig {
     let scanout_blob = scanout_override.unwrap_or_else(is_remote_session);
     let blt_pipeline_raw = os::reg_dword(c"BltPipeline", 2);
     let blt_early_flush = os::reg_dword(c"BltEarlyFlush", 1) != 0;
-    let blt_hysteresis = os::reg_dword(c"BltHysteresis", 1) != 0;
+    let blt_hysteresis = os::reg_dword(c"BltHysteresis", 0) != 0;
     let blt_persistent_map = os::reg_dword(c"BltPersistentMap", 1) != 0;
     let blt_avx2 = os::reg_dword(c"BltAvx2", 1) != 0;
     // Non-empty VGPU_BLT_NT_STORE wins over the registry value; anything whose
@@ -442,7 +442,7 @@ mod tests {
             false,
             2,
             true,
-            true,
+            false,
             true,
             true,
             false,
@@ -466,7 +466,7 @@ mod tests {
         assert!(!d.scanout_blob);
         assert_eq!(d.blt_pipeline, 2);
         assert!(d.blt_early_flush);
-        assert!(d.blt_hysteresis);
+        assert!(!d.blt_hysteresis);
         assert!(d.blt_persistent_map);
         assert!(d.blt_avx2);
         assert_eq!(d.blt_nt_store, BLT_NT_STORE_DEFAULT);
