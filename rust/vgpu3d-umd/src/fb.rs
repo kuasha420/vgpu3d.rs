@@ -151,6 +151,111 @@ impl PresentRegion {
     }
 }
 
+/// Phase D #9: small per-resource `D3D11_TEXTURE2D_DESC` cache shared by
+/// `vgpuBltSource` and `fb_present_locked`.
+///
+/// Entries are keyed by the owning `TRITON_RESOURCE` address and the queried
+/// resource pointer, and are dropped by `desc_cache_invalidate` in
+/// `blt::release_source` (`tritonDestroyResource` calls `vgpuBltSourceRelease`
+/// before the resource memory can be reused). A lookup additionally checks the
+/// cached shape against the live `TRITON_RESOURCE`'s Width/Height/Format and
+/// SampleDesc.Count, so a swapchain change or a recycled address can never
+/// return a stale descriptor. Kill switch: `BltDescCache=0` /
+/// `VGPU_BLT_DESC_CACHE=0` restores the pre-9130 QueryInterface + GetDesc path.
+const DESC_CACHE_SLOTS: usize = 8;
+
+#[derive(Clone, Copy)]
+struct DescCacheEntry {
+    owner: usize,
+    res: usize,
+    desc: tr::D3D11_TEXTURE2D_DESC,
+}
+
+struct DescCache {
+    entries: [Option<DescCacheEntry>; DESC_CACHE_SLOTS],
+    next: usize,
+}
+
+static DESC_CACHE: Mutex<DescCache> = Mutex::new(DescCache {
+    entries: [None; DESC_CACHE_SLOTS],
+    next: 0,
+});
+
+fn desc_cache_lock() -> std::sync::MutexGuard<'static, DescCache> {
+    DESC_CACHE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn desc_shape_matches(desc: &tr::D3D11_TEXTURE2D_DESC, r: &tr::TRITON_RESOURCE) -> bool {
+    desc.Width == r.Width
+        && desc.Height == r.Height
+        && desc.Format == r.Format
+        && (desc.SampleDesc.Count == r.SampleDesc.Count || desc.SampleDesc.Count == 1)
+}
+
+fn desc_cache_find(
+    owner: usize,
+    res: usize,
+    r: &tr::TRITON_RESOURCE,
+) -> Option<tr::D3D11_TEXTURE2D_DESC> {
+    let c = desc_cache_lock();
+    for e in c.entries.iter().flatten() {
+        if e.owner == owner && e.res == res && desc_shape_matches(&e.desc, r) {
+            return Some(e.desc);
+        }
+    }
+    None
+}
+
+fn desc_cache_store(owner: usize, res: usize, desc: tr::D3D11_TEXTURE2D_DESC) {
+    let mut c = desc_cache_lock();
+    let idx = c.next % DESC_CACHE_SLOTS;
+    c.next = (idx + 1) % DESC_CACHE_SLOTS;
+    if let Some(slot) = c.entries.get_mut(idx) {
+        *slot = Some(DescCacheEntry { owner, res, desc });
+    }
+}
+
+/// Drops every cached descriptor owned by `owner` (a `TRITON_RESOURCE`
+/// address); called from `blt::release_source`.
+pub(crate) fn desc_cache_invalidate(owner: usize) {
+    let mut c = desc_cache_lock();
+    for slot in c.entries.iter_mut() {
+        if slot.as_ref().is_some_and(|e| e.owner == owner) {
+            *slot = None;
+        }
+    }
+}
+
+/// Returns the `ID3D11Texture2D` descriptor for `res` on behalf of the
+/// `TRITON_RESOURCE` at `owner`, through the #9 cache when enabled.
+///
+/// # Safety
+/// `owner` must point to a live `TRITON_RESOURCE` and `res` must be NULL or a
+/// live `ID3D11Resource` pointer belonging to it.
+pub(crate) unsafe fn texture2d_desc_cached(
+    owner: *mut tr::TRITON_RESOURCE,
+    res: *mut tr::ID3D11Resource,
+) -> Option<tr::D3D11_TEXTURE2D_DESC> {
+    if crate::config::config().blt_desc_cache && !owner.is_null() {
+        let owner_key = owner as usize;
+        let res_key = res as usize;
+        // SAFETY: owner points to a live TRITON_RESOURCE (caller contract);
+        // shape fields are immutable after creation.
+        let r = unsafe { &*owner };
+        if let Some(desc) = desc_cache_find(owner_key, res_key, r) {
+            return Some(desc);
+        }
+        // SAFETY: res is NULL or a live resource pointer (caller contract).
+        let tex = unsafe { com::texture2d_from_resource(res) }.ok()?;
+        let desc = com::texture2d_desc(&tex)?;
+        desc_cache_store(owner_key, res_key, desc);
+        return Some(desc);
+    }
+    // SAFETY: res is NULL or a live resource pointer (caller contract).
+    let tex = unsafe { com::texture2d_from_resource(res) }.ok()?;
+    com::texture2d_desc(&tex)
+}
+
 const IID_ID3D11_FENCE: Guid = winapi::guid(
     0xaffd_e9d1,
     0x1df7,
@@ -1181,12 +1286,9 @@ unsafe fn fb_present_locked(
     // SAFETY: zero-initialises this POD C struct/stack buffer.
     let mut d: tr::D3D11_TEXTURE2D_DESC = unsafe { zeroed() };
     // SAFETY: p_res is the live resource pointer read from src (checked
-    // non-null above).
-    if let Ok(tex) = unsafe { com::texture2d_from_resource(p_res) } {
-        if let Some(desc) = com::texture2d_desc(&tex) {
-            d = desc;
-        }
-        // `tex` drops here, balancing the QueryInterface reference.
+    // non-null above); src is the live TRITON_RESOURCE borrowed by the caller.
+    if let Some(desc) = unsafe { texture2d_desc_cached(src, p_res) } {
+        d = desc;
     }
     if d.SampleDesc.Count != 1 {
         return;
@@ -1536,5 +1638,56 @@ mod tests {
         assert_eq!(top_down_pixel(&buf, 12, 2, 2, 2, 0), None);
         assert_eq!(top_down_pixel(&buf, 12, 2, 2, 0, 2), None);
         assert_eq!(top_down_pixel(&buf, 4, 2, 2, 0, 0), None);
+    }
+
+    #[test]
+    fn desc_cache_round_trip_shape_check_and_invalidate() {
+        let owner = 0xDEAD_0001usize;
+        let res = 0xDEAD_0002usize;
+        let other = 0xDEAD_0101usize;
+        desc_cache_invalidate(owner);
+        desc_cache_invalidate(other);
+
+        // SAFETY: zero-initialises test POD structs; fields are then set.
+        let mut r: tr::TRITON_RESOURCE = unsafe { zeroed() };
+        r.Width = 1920;
+        r.Height = 1080;
+        r.Format = 87;
+        r.SampleDesc.Count = 1;
+        // SAFETY: zero-initialises a test descriptor; fields are then set.
+        let mut desc: tr::D3D11_TEXTURE2D_DESC = unsafe { zeroed() };
+        desc.Width = 1920;
+        desc.Height = 1080;
+        desc.Format = 87;
+        desc.SampleDesc.Count = 1;
+        desc.MipLevels = 1;
+
+        desc_cache_store(owner, res, desc);
+        let got = desc_cache_find(owner, res, &r).expect("stored descriptor must hit");
+        assert_eq!(got.Width, 1920);
+        assert_eq!(got.Height, 1080);
+        assert_eq!(got.Format, 87);
+        assert_eq!(got.MipLevels, 1);
+
+        // A different resource pointer must not reuse the entry.
+        assert!(desc_cache_find(owner, res + 1, &r).is_none());
+        // A stale shape (swapchain resize) is rejected even if the slot survives.
+        r.Width = 1280;
+        assert!(desc_cache_find(owner, res, &r).is_none());
+        r.Width = 1920;
+
+        // A companion texture is single-sample even when the back buffer is not.
+        r.SampleDesc.Count = 2;
+        assert!(desc_cache_find(owner, res, &r).is_some());
+        r.SampleDesc.Count = 1;
+
+        // Invalidation removes only the owning resource's entries.
+        desc_cache_store(other, res, desc);
+        desc_cache_store(owner, res, desc);
+        desc_cache_invalidate(owner);
+        assert!(desc_cache_find(owner, res, &r).is_none());
+        assert!(desc_cache_find(other, res, &r).is_some());
+        desc_cache_invalidate(other);
+        assert!(desc_cache_find(other, res, &r).is_none());
     }
 }

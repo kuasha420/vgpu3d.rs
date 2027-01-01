@@ -1,7 +1,7 @@
 [target.x86_64-pc-windows-gnu]
 linker = "x86_64-w64-mingw32-gcc-posix"
 ar = "x86_64-w64-mingw32-ar"
-rustflags = ["-C", "link-args=-Wl,--allow-multiple-definition"]
+rustflags = ["-C", "link-args=-Wl,--allow-multiple-definition", "-C", "target-cpu=x86-64-v2"]
 
 [source.crates-io]
 replace-with = "vendored-sources"

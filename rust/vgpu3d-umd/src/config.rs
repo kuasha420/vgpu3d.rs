@@ -4,9 +4,9 @@
 //! Replaces the scattered per-module `OnceLock`s / registry reads for
 //! `Scanout`, `BltPipeline`, `BltEarlyFlush`, `BltHysteresis`,
 //! `BltPersistentMap`, `BltAvx2`, `BltNtStore`, `FbAsync`, `FbEventWait`,
-//! `LinearBackbuffer`, `TearCheck` and `VGPU_STATS_EVERY`. The
-//! registry value names, defaults, clamps and ODS log lines are unchanged; the
-//! active overrides are logged from `load`.
+//! `LinearBackbuffer`, `TearCheck`, `Stats`, `BltDescCache` and
+//! `VGPU_STATS_EVERY`. The registry value names, defaults, clamps and ODS log
+//! lines are unchanged; the active overrides are logged from `load`.
 
 use std::sync::OnceLock;
 
@@ -26,6 +26,13 @@ pub const BLT_DIRTY_RECTS_DEFAULT: bool = false;
 /// Default for `FbDirtyUnion` queued-tail dirty-rect coalescing (#7). Kept off
 /// until A/B on the KVM guest proves it wins.
 pub const FB_DIRTY_UNION_DEFAULT: bool = false;
+/// Default for `Stats` timing-only QPCs and `vgpu_blt_stats` (#11). On keeps
+/// the historical ODS stats output; `Stats=0` / `VGPU_STATS=0` skips them.
+pub const STATS_DEFAULT: bool = true;
+/// Default for `BltDescCache` per-resource `D3D11_TEXTURE2D_DESC` cache (#9).
+/// Safe because entries are dropped with the owning `TRITON_RESOURCE` and the
+/// cached descriptor is shape-checked before use.
+pub const BLT_DESC_CACHE_DEFAULT: bool = true;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VgpuConfig {
@@ -74,6 +81,14 @@ pub struct VgpuConfig {
     /// unstarted tail job in `fb_async_present` with the new dirty rect's
     /// union bounding box instead of waiting for a free ring slot.
     pub fb_dirty_union: bool,
+    /// `Stats` (REG_DWORD, default 1) / `VGPU_STATS`: collect the timing-only
+    /// blt QPCs and call `vgpu_blt_stats`. Off skips the 4 extra QPCs and the
+    /// stats mutex per present (the first QPC for fast-run pipelining stays).
+    pub stats: bool,
+    /// `BltDescCache` (REG_DWORD, default 1) / `VGPU_BLT_DESC_CACHE`: cache
+    /// the queried `D3D11_TEXTURE2D_DESC` per present resource in `fb.rs` /
+    /// `blt.rs` instead of a QueryInterface + GetDesc + Release every frame.
+    pub blt_desc_cache: bool,
 }
 
 impl VgpuConfig {
@@ -95,6 +110,8 @@ impl VgpuConfig {
             wsi_shared: true,
             blt_dirty_rects: BLT_DIRTY_RECTS_DEFAULT,
             fb_dirty_union: FB_DIRTY_UNION_DEFAULT,
+            stats: STATS_DEFAULT,
+            blt_desc_cache: BLT_DESC_CACHE_DEFAULT,
         }
     }
 
@@ -137,6 +154,8 @@ impl VgpuConfig {
         wsi_shared: bool,
         blt_dirty_rects: bool,
         fb_dirty_union: bool,
+        stats: bool,
+        blt_desc_cache: bool,
     ) -> Self {
         Self {
             scanout_blob,
@@ -154,6 +173,8 @@ impl VgpuConfig {
             wsi_shared,
             blt_dirty_rects,
             fb_dirty_union,
+            stats,
+            blt_desc_cache,
         }
     }
 }
@@ -223,6 +244,20 @@ fn load() -> VgpuConfig {
             .is_some_and(|&b| b != b'0'),
         None => os::reg_dword(c"FbDirtyUnion", u32::from(FB_DIRTY_UNION_DEFAULT)) != 0,
     };
+    let stats = match os::getenv_a::<16>(c"VGPU_STATS") {
+        Some(s) => s
+            .as_bytes()
+            .first()
+            .is_some_and(|&b| b != b'0'),
+        None => os::reg_dword(c"Stats", u32::from(STATS_DEFAULT)) != 0,
+    };
+    let blt_desc_cache = match os::getenv_a::<16>(c"VGPU_BLT_DESC_CACHE") {
+        Some(s) => s
+            .as_bytes()
+            .first()
+            .is_some_and(|&b| b != b'0'),
+        None => os::reg_dword(c"BltDescCache", u32::from(BLT_DESC_CACHE_DEFAULT)) != 0,
+    };
 
     let cfg = VgpuConfig::from_raw(
         scanout_blob,
@@ -240,6 +275,8 @@ fn load() -> VgpuConfig {
         wsi_shared,
         blt_dirty_rects,
         fb_dirty_union,
+        stats,
+        blt_desc_cache,
     );
 
     tr_log!(
@@ -284,6 +321,14 @@ fn load() -> VgpuConfig {
     tr_log!(
         "vgpu: fb dirty union {}",
         if cfg.fb_dirty_union { "on" } else { "off" }
+    );
+    tr_log!(
+        "vgpu: stats {}",
+        if cfg.stats { "on" } else { "off (timing skipped)" }
+    );
+    tr_log!(
+        "vgpu: blt desc cache {}",
+        if cfg.blt_desc_cache { "on" } else { "off" }
     );
     cfg
 }
@@ -336,6 +381,8 @@ mod tests {
             false,
             true,
             false,
+            false,
+            true,
         );
         assert_eq!(c.blt_pipeline, 2);
         assert_eq!(c.stats_every, 600);
@@ -353,6 +400,8 @@ mod tests {
         assert!(!c.wsi_shared);
         assert!(c.blt_dirty_rects);
         assert!(!c.fb_dirty_union);
+        assert!(!c.stats);
+        assert!(c.blt_desc_cache);
         let d = VgpuConfig::from_raw(
             false,
             2,
@@ -369,6 +418,8 @@ mod tests {
             true,
             BLT_DIRTY_RECTS_DEFAULT,
             FB_DIRTY_UNION_DEFAULT,
+            STATS_DEFAULT,
+            BLT_DESC_CACHE_DEFAULT,
         );
         assert_eq!(d, VgpuConfig::defaults());
     }
@@ -391,6 +442,8 @@ mod tests {
         assert!(d.wsi_shared);
         assert_eq!(d.blt_dirty_rects, BLT_DIRTY_RECTS_DEFAULT);
         assert_eq!(d.fb_dirty_union, FB_DIRTY_UNION_DEFAULT);
+        assert_eq!(d.stats, STATS_DEFAULT);
+        assert_eq!(d.blt_desc_cache, BLT_DESC_CACHE_DEFAULT);
     }
 
     #[test]

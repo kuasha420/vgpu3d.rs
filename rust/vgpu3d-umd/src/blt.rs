@@ -727,6 +727,10 @@ pub(crate) unsafe fn release_source(
     p_d: *mut tr::TRITON_DEVICE,
     r: &mut tr::TRITON_RESOURCE,
 ) {
+    // Drop this resource's #9 descriptor cache entries before any field is
+    // reset; tritonDestroyResource calls this before the TRITON_RESOURCE
+    // memory can be reused.
+    crate::fb::desc_cache_invalidate(r as *mut tr::TRITON_RESOURCE as usize);
     for slot in r.pVgpuStagingRing.iter_mut() {
         let tex = *slot;
         *slot = core::ptr::null_mut();
@@ -795,6 +799,7 @@ pub unsafe extern "C" fn vgpuBltSource(
     if p_d.is_null() || src.is_null() {
         return 0;
     }
+    let src_ptr = src;
     // SAFETY: src is non-null and the caller owns a live TRITON_RESOURCE.
     let src = unsafe { &mut *src };
     // the companion holds the resolved / single-subresource copy of the frame
@@ -823,12 +828,10 @@ pub unsafe extern "C" fn vgpuBltSource(
     // SAFETY: zero-initialises this POD C struct/stack buffer.
     let mut d: tr::D3D11_TEXTURE2D_DESC = unsafe { zeroed() };
     // SAFETY: copy_src is the resource's live pResource pointer (checked
-    // non-null above) / its live companion.
-    if let Ok(tex) = unsafe { crate::com::texture2d_from_resource(copy_src) } {
-        if let Some(desc) = crate::com::texture2d_desc(&tex) {
-            d = desc;
-        }
-        // `tex` drops here, balancing the QueryInterface reference.
+    // non-null above) / its live companion, and src_ptr is the owning live
+    // TRITON_RESOURCE.
+    if let Some(desc) = unsafe { crate::fb::texture2d_desc_cached(src_ptr, copy_src) } {
+        d = desc;
     }
     let format = PixelFormat::classify(d.Format);
     let swizzle = format.needs_swizzle();
@@ -937,6 +940,10 @@ pub unsafe extern "C" fn vgpuBltSource(
     }
 
     let mut bt = [0i64; 5];
+    // #11: the first QPC always runs — it feeds the fast-run pipelining gate;
+    // the four timing-only QPCs and the stats mutex are skipped when stats
+    // are disabled (`Stats=0` / `VGPU_STATS=0`).
+    let stats_on = crate::stats::stats_enabled();
     // SAFETY: QueryPerformanceCounter writes through a valid stack pointer.
     unsafe { winapi::QueryPerformanceCounter(&mut bt[0]) };
     // Pipelining: after a short run of presents less than 50 ms apart
@@ -1070,8 +1077,10 @@ pub unsafe extern "C" fn vgpuBltSource(
         Ok(m) => m,
         Err(_) => return 0,
     };
-    // SAFETY: QueryPerformanceCounter writes through a valid stack pointer.
-    unsafe { winapi::QueryPerformanceCounter(&mut bt[1]) };
+    if stats_on {
+        // SAFETY: QueryPerformanceCounter writes through a valid stack pointer.
+        unsafe { winapi::QueryPerformanceCounter(&mut bt[1]) };
+    }
 
     // next ring slot: the previous presents' slots may still be waiting in the
     // KMD for DWM's next frame boundary
@@ -1100,8 +1109,10 @@ pub unsafe extern "C" fn vgpuBltSource(
             dst_ptr = core::ptr::null_mut();
         }
     }
-    // SAFETY: QueryPerformanceCounter writes through a valid stack pointer.
-    unsafe { winapi::QueryPerformanceCounter(&mut bt[2]) };
+    if stats_on {
+        // SAFETY: QueryPerformanceCounter writes through a valid stack pointer.
+        unsafe { winapi::QueryPerformanceCounter(&mut bt[2]) };
+    }
     bt[3] = bt[2];
     let mut ret: tr::D3DKMT_HANDLE = 0;
     if failed(hr) || dst_ptr.is_null() {
@@ -1208,8 +1219,10 @@ pub unsafe extern "C" fn vgpuBltSource(
                 );
             }
         }
-        // SAFETY: QueryPerformanceCounter writes through a valid stack pointer.
-        unsafe { winapi::QueryPerformanceCounter(&mut bt[3]) };
+        if stats_on {
+            // SAFETY: QueryPerformanceCounter writes through a valid stack pointer.
+            unsafe { winapi::QueryPerformanceCounter(&mut bt[3]) };
+        }
         // Unlocks the per-present slot (no-op for persistent mappings) before
         // the readback texture is unmapped, matching the old unlock order.
         drop(locked);
@@ -1223,10 +1236,12 @@ pub unsafe extern "C" fn vgpuBltSource(
     // `MappedTexture` re-acquires CTX_LOCK and unmaps the readback texture in
     // Drop before the final timestamp/stats.
     drop(mapped);
-    // SAFETY: QueryPerformanceCounter writes through a valid stack pointer.
-    unsafe { winapi::QueryPerformanceCounter(&mut bt[4]) };
-    // SAFETY: bt is a valid 5-element QPC timestamp array.
-    unsafe { crate::stats::vgpu_blt_stats(d.Width, d.Height, bt.as_ptr()) };
+    if stats_on {
+        // SAFETY: QueryPerformanceCounter writes through a valid stack pointer.
+        unsafe { winapi::QueryPerformanceCounter(&mut bt[4]) };
+        // SAFETY: bt is a valid 5-element QPC timestamp array.
+        unsafe { crate::stats::vgpu_blt_stats(d.Width, d.Height, bt.as_ptr()) };
+    }
     ret
 }
 

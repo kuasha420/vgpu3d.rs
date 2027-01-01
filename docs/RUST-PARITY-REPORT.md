@@ -940,3 +940,135 @@ options: `rust/vgpu3d-umd/src/blt.rs`, `fb.rs`, `config.rs`,
   `pkg_9128` (`oem32.inf`) present.
 - **Tree clean on `vgpu3d.rs`**; `main` untouched at `52bbf7f`; not pushed;
   `upstream/` untouched.
+
+## Step 9130 — Phase D target-cpu, desc cache, stats gating (#10/#9/#11; #8 evaluated/skipped)
+
+Shipped `1.0.26361.9130` on branch `vgpu3d.rs` (code commit `82608de` +
+release INF/docs commit). Implements Phase D (#10/#9/#11) of the Rust
+perf options: `rust/.cargo/config.toml`,
+`rust/vgpu3d-umd/src/{blt,fb,stats,config}.rs`; #8 was evaluated and
+deliberately not implemented.
+
+- **#10 `-C target-cpu=x86-64-v2`:** `rust/.cargo/config.toml`
+  `[target.x86_64-pc-windows-gnu]` adds `-C target-cpu=x86-64-v2`
+  (SSE4.2 + POPCNT) for the UMD/tools build; runtime
+  `is_x86_feature_detected!("avx2")` gates unchanged. Guest safety: the
+  guest exposes AVX2 (AVX2 blt kernels run and P1/P2 pass), so v2 is a
+  strict subset of the guest's ISA. Codegen: SSE4.1/4.2-class
+  instructions 13 (9129 `x86-64`) → 35 (9130 v2); a temporary stock
+  `x86-64` rebuild of the same 9130 tree (9131 test build, md5
+  `F12FF61D…`, 624,128 B) has 118,871 instructions vs 118,196 for v2
+  (−675, −0.57 %; UMD 624,128 → 622,080 B), adding pminsd/pmaxsd (28
+  each), pinsrd (55), pextrd, pcmpeqq, phminposuw, blendvpd, pmovzxbw/
+  zxdq and vinserti128/f128. P1 A/B stock vs v2 (2 trials, separate
+  boots): stock dwm 125.094/125.904, flip 1415.88/1405.88, fence p50
+  24/23 µs; v2 (full3) dwm 124.98/125.97, flip 1484.85/1464.89, fence
+  p50 21.84/25.82 µs (+4.9 %/+4.2 % flip, both trials higher, dwm
+  neutral, no regression; host load differed between boots → directional).
+- **#9 per-resource `D3D11_TEXTURE2D_DESC` cache (`BltDescCache` /
+  `VGPU_BLT_DESC_CACHE`, default on):** 8-slot cache in `fb.rs` keyed by
+  owning `TRITON_RESOURCE` + queried resource, shared by `vgpuBltSource`
+  and `fb_present_locked`; hits are shape-checked against the live
+  `TRITON_RESOURCE` (Width/Height/Format/SampleDesc.Count, companion
+  single-sample tolerated) and entries are dropped in
+  `blt::release_source` (called from `tritonDestroyResource`) so
+  swapchain changes or recycled addresses cannot return stale descs.
+  Kill switch `BltDescCache=0` / `VGPU_BLT_DESC_CACHE=0` restores
+  QueryInterface + GetDesc + Release. Host test
+  `desc_cache_round_trip_shape_check_and_invalidate` covers hit, miss,
+  stale shape, companion sample count and per-owner invalidation
+  (umd 68/68). A/B (`results/20261231_step_9130_ab/phased_ab.json`,
+  windowed Present1 1280×720, 5 s + 1 s warmup, `--sleep-ms 8`, 2
+  trials/mode): off 62.95 FPS / interval 15.85/15.90/16.44 ms / call
+  1.19/1.17 ms / wait 29.4 µs / copy 313.0 µs; on 62.87 FPS / 15.88/
+  15.92/16.39 ms / 1.19/1.16 ms / wait 28.1 µs / copy 316.6 µs —
+  neutral within noise, config line `vgpu: blt desc cache off` only in
+  off trials. Direct microbenchmark: QI+GetDesc+Release **29.5 ns/op**
+  (GetDesc alone 1.5 ns) vs cached lookup **10.0 ns/op** → ~19.5 ns/frame
+  saved on this stack; kept default on.
+- **#11 gate timing-only QPCs + `vgpu_blt_stats` (`Stats` / `VGPU_STATS`,
+  default on):** `stats::stats_enabled()` gates the four timing-only QPCs
+  (`bt[1..4]`) and the `vgpu_blt_stats` call/mutex in `vgpuBltSource`;
+  the `bt[0]` QPC needed for `fast_run` pipelining always runs.
+  `Stats=0` logs `vgpu: stats off (timing skipped)` and emits no blt
+  stats lines. A/B: off 62.71 FPS / call 1.16/1.12 ms / 0 stats lines;
+  on 63.03 FPS / 1.18/1.14 ms / 3 stats lines — neutral within noise
+  (sleep-capped probe). Microbenchmark: QPC 15.4 ns, SRWLOCK lock/unlock
+  9.3 ns, four QPCs + one lock/unlock **70.5 ns/frame** (plus the
+  vgpu_blt_stats bookkeeping, ≈70–90 ns/frame skipped with `Stats=0`).
+  Default stays on to keep historical ODS stats/diagnostics.
+- **#8 two-thread parallel copy ≥ 4 MB — evaluated, skipped:** guest
+  probe with 3 rotating src/dst buffers: 4 MB 64.5 → 38.2 µs (1.69×,
+  cache-resident), 1440p 852.0 → 851.2 µs (1.00×), 4K 2344.2 → 2269.5 µs
+  (1.03×). At ≥1440p single-thread AVX2 already saturates guest memory
+  bandwidth; only the cache-resident 4 MB case wins (~26 µs/frame) and
+  does not justify a persistent worker thread in the present path. Not
+  implemented; documented in `docs/RUST-BOTTLENECK-BENCH.md` (Phase D).
+- **Unit tests / checks:** abi 3/3, `vgpu3d-umd` **68/68** (1 new desc
+  cache test; config tests extended for `Stats`/`BltDescCache`), xtask
+  6/6; clippy windows-gnu `--all-targets -D warnings` clean;
+  `SKIP_BUILD=1 build/rust_ci.sh` clean; unsafe budget 54 files **445
+  blocks / 377 unsafe fns / 3 impls** (was 440/376/3; `fb.rs` +5/+1;
+  generated ABI 2415/2459); `build/unsafe_budget.py --audit` regenerated
+  `docs/RUST-UNSAFE-AUDIT.md`; `check_patches.sh` → `patches ok` (no
+  C/ABI changes this phase; m1/p4 unchanged).
+- **Build/deploy:** UMD built in `vgpu3d-builder-rust` with
+  `VGPU_TRITON_SRC=out/triton-mesa-p4` → `out/umd3d-9130/vgpu_d3d11.dll`
+  **622,080 B**, md5 **`E200E226DE22D31E92DFC40A6474971D`**, export table
+  45 names (`Number in Export Address Table 0x2d`, unchanged). Venus
+  `0310ABA66CA4EC7A2E46E45B4183A046`, KMD
+  `151117E9319C8C44108554618F81588E`, DXVK unchanged. INF
+  `DriverVer=12/31/2026,1.0.26361.9130`; `pkg_9130` = `pkg_9129` + new
+  UMD/INF only, signed, installed as `oem34.inf`; `pkg_9129` (`oem33.inf`)
+  rollback. `tests/common.py` pins 9130 + UMD md5 `E200E226…`.
+- **Gates (`results/20261231_step_9130_full3`, wall 1127.3 s, run with
+  `--with-lowmem`; all 8 PASS):** R5 PASS (reset boot loaded directly,
+  clean boot `22:20:46` dev=OK ver=1.0.26361.9130 guard=0, LogonUI
+  1000=0); R1 PASS (`VER=1.0.26361.9130 DEV=OK/CM_PROB_NONE
+  TESTSIGN=True GUARD=0 dwm=1 md5_mismatch=0`); R4 PASS (frames=21,
+  nonblack 21/21, dsh_label_frames=2, dark 276–277, patterns 1, bad 0,
+  icon-only 19, edge 1, clock 1); P1 PASS (dwm 124.98/125.97, flip
+  1484.85/1464.89, fence p50 21.84/25.82 µs, zero crashes/TDR; extras:
+  blt_720p 754.76/629.26, gl_720p 423.61/408.43, d2d_2k 566.44/581.76,
+  drawcalls_2k 2627.11/1578.94, cl_fp32 522.57/483.46, flip_3buf
+  1445.70/1390.97; suite wall 8.63/8.90 s); P2 PASS (modes 5, supported
+  cap 348, torn 0, ratio 0.0 %, corrupt 0, legacy blt 27/77 = 35.1 %
+  known-expected, flip/GL 4/4); R3 PASS (runs 3, rendered 24/24, explorer
+  72/72, app_crashes 0, stale_wer 1, dwm_restarts 0, tdr 0); R2 PASS
+  (App 1000/1001 since boot 0, stale_wer 5, TDR 4101 0, System 2004 0,
+  bugcheck 1001 0, new_dumps 0, newest dump LogonUI.exe.6008.dmp
+  @22:09:17 is a shell lowmem artifact from full1's R6, classified stale;
+  boot unchanged 22:20:46.5); R6 PASS (rc=0 wall 71 s, dev=OK
+  ver=1.0.26361.9130, tdr=0 bugcheck=0 driver_crashes=0 shell_oom_events=2
+  sys2004=1 stale_wer=0 new_dumps [], commit_free 49,204 MB).
+  Environment notes: `full1` failed R3/R2 on a Windows
+  `ShellHost.exe`/`ucrtbase.dll` `0xc0000409` failfast (App 1000/1001, 1
+  stale WER; same known shell flake documented for 9123 full2, no driver
+  crash/TDR/dump); `full2` was discarded because the R5 `virsh reset`
+  left the domain stopped (recovered with `virsh start` + QGA ping, no
+  driver/TDR events). `full3` is the clean bundle.
+- **RDP multi-resolution + ODS audit
+  (`results/20261231_step_9130_rdp_vis`):** 1920x1080 → 1920x1129 →
+  1920x1080 with `+dynamic-resolution /gfx`; non-black **100.0 %** all
+  three cycles (means 220.07 / 224.83 / 229.44), client alive each;
+  post-state `GUARD=0 DEV=OK PROB=CM_PROB_NONE DWM=2`, logoff 2/3,
+  foreign `[]`. ODS `ods_ct_9130.log` 691 lines: **0** `adapter re-enum`,
+  **0** `reopen`, 0 `D3DKMTQueryResourceInfo failed`, 0 `OpenResource
+  failed`, 0 `share handle private data`; 14 cross-session QRI misses all
+  resolved via Venus handle. `sharetest` cross-process shared texture
+  PASS (pixels B=bf G=80 R=40 A=ff, child exit 0).
+- **vkcube (`results/20261231_step_9130_vk`, 1000 frames 1280x720,
+  `vk_bench`, pm0/pm1):** pm0 **571.9 FPS** (span 1.747 s), pm1 **835.7
+  FPS** (span 1.195 s); present p50/p95/p99 pm0 1297.9/2966.8/4507.3 µs
+  (last 500), pm1 1022.3/1543.7/2178.7 µs; vs 9129 884.4 / 860.0 FPS
+  (host load differed; pm0 lower, pm1 −3 %, directional only).
+- **Rollback:** `BltDescCache=0` / `VGPU_BLT_DESC_CACHE=0` (pre-9130
+  QI+GetDesc+Release), `Stats=0` / `VGPU_STATS=0` (timing-only QPCs +
+  stats skipped); prior Phase B/C knobs unchanged; `Scanout=blob`;
+  `pkg_9129` (`oem33.inf`) is the rollback package.
+- **Guest end state:** 9130 (`oem34.inf`), UMD `E200E226…` (622,080 B),
+  Venus `0310ABA6…`, KMD `151117E9…`; DEV=OK/CM_PROB_NONE, GUARD=0, DWM
+  running, RDP 3389 open, foreign clients `[]`, no harness sessions;
+  `pkg_9129` (`oem33.inf`) present.
+- **Tree clean on `vgpu3d.rs`**; `main` untouched at `52bbf7f`; not pushed;
+  `upstream/` untouched.

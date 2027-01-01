@@ -363,3 +363,111 @@ one 96×96 dirty rect in a 1280×720 FLIP_SEQUENTIAL swapchain.
 - Raw data/scripts: scratch `phasec_ab.py`, `dirty_probe.cpp`,
   `pc_quick.py`; results `20261231_step_9129_ab3`, `..._probetest`,
   `..._quick`.
+
+## Phase D target-cpu, desc cache and stats gating — measurements and 9130 decision
+
+Date: 2026-12-31. Guest build under test 9130 (`E200E226…`); A/B runs on
+the RELEASE UMD via interactive RDP scheduled tasks (2 trials/mode, host
+load 4–6). #8 was evaluated with a guest CPU probe only and **skipped**.
+
+### #10 `-C target-cpu=x86-64-v2` (build flag)
+
+- `rust/.cargo/config.toml` `[target.x86_64-pc-windows-gnu]` now carries
+  `-C target-cpu=x86-64-v2` (SSE4.2 + POPCNT) for the UMD/tools build.
+  Runtime `is_x86_feature_detected!("avx2")` gates are unchanged for the
+  AVX2 kernels. Guest safety: the guest exposes AVX2 (AVX2 blt kernels
+  run and P1/P2 gates pass), so the x86-64-v2 subset is a strict subset
+  of what the guest already executes.
+- Codegen (mingw objdump): 9129 stock `x86-64` has 13 SSE4.1/4.2-class
+  instructions (popcnt/ptest/crc32/pmulld/pcmpistri/pshufb); 9130 v2 has
+  35. A stock-`x86-64` rebuild of the exact 9130 tree (temporary 9131
+  test build, md5 `F12FF61D…`, 624,128 B) has 118,871 instructions vs
+  118,196 for v2 (−675, −0.57 %; UMD 624,128 → 622,080 B). New v2
+  mnemonics include pminsd/pmaxsd (28 each), pinsrd (55), pextrd,
+  pcmpeqq, phminposuw, blendvpd, pmovzxbw/zxdq and vinserti128/f128,
+  replacing scalar pmaxub/word tail sequences.
+- P1 A/B (2 trials each, separate boots; stock 9131 vs shipped 9130 v2):
+  stock dwm 125.094/125.904, flip 1415.88/1405.88, fence p50 24/23 µs,
+  blt 729.80/730.69, flip_3buf 1349.28/1394.30; v2 (full3) dwm
+  124.98/125.97, flip 1484.85/1464.89, fence p50 21.84/25.82 µs, blt
+  754.76/629.26, flip_3buf 1445.70/1390.97. Flip is +4.9 %/+4.2 % (both
+  trials higher), dwm −0.1 %/+0.1 %, fence p50 21.84/25.82 vs 24/23 µs,
+  blt +3.4 %/−13.9 % (host-load mixed), flip_3buf +7.1 %/−0.2 %; host
+  load differed between boots, so directional with no regression. 9129
+  full1 P1 for reference: dwm 125.945/126.021, flip 1272.95/1497.63,
+  fence p50 21/24 µs.
+
+### #9 per-resource `D3D11_TEXTURE2D_DESC` cache (`BltDescCache`, default on)
+
+- `fb.rs` caches `(TRITON_RESOURCE, resource)` → desc in an 8-slot mutex
+  array shared by `vgpuBltSource` / `fb_present_locked`; every hit is
+  shape-checked against the live `TRITON_RESOURCE`
+  (Width/Height/Format/SampleDesc.Count), entries are dropped in
+  `blt::release_source` (called from `tritonDestroyResource`), and
+  `BltDescCache=0` / `VGPU_BLT_DESC_CACHE=0` restores the QueryInterface
+  + GetDesc + Release path. Host test
+  `desc_cache_round_trip_shape_check_and_invalidate` covers hit, stale
+  shape, companion sample-count, and owner invalidation.
+- A/B (`results/20261231_step_9130_ab/phased_ab.json`, windowed Present1
+  probe 1280×720, 5 s + 1 s warmup, `--sleep-ms 8`, 2 trials/mode; probe
+  is sleep-capped at ~63 FPS):
+
+| mode | trials | fps | interval mean / p50 / p99 ms | call mean / p50 ms | blt wait/copy µs |
+|---|---:|---:|---|---:|---:|
+| `BltDescCache` off | 2 | 62.95 | 15.85 / 15.90 / 16.44 | 1.19 / 1.17 | 29.4 / 313.0 |
+| `BltDescCache` on | 2 | 62.87 | 15.88 / 15.92 / 16.39 | 1.19 / 1.16 | 28.1 / 316.6 |
+
+  Neutral within noise; the config line `vgpu: blt desc cache off` is
+  present only in the off trials. A direct CPU microbenchmark
+  (`probe_phaseD_overhead.exe`, RDP session, 1280×720 FLIP_SEQUENTIAL
+  backbuffer, 200 k iterations) measured QueryInterface+GetDesc+Release
+  at **29.5 ns/op** (GetDesc alone 1.5 ns) vs a cached lookup
+  (SRWLOCK + 8-slot scan + shape compare) at **10.0 ns/op** — about
+  **19.5 ns/frame saved** on this DXVK/Windows COM stack. Kept default-on
+  (3 virtual COM calls + 2 refcount ops removed per present, safe
+  invalidation, kill switch).
+
+### #11 gate timing-only QPCs + `vgpu_blt_stats` (`Stats`, default on)
+
+- `stats::stats_enabled()` (`Stats` registry / `VGPU_STATS` env, default
+  on) gates the four timing-only QPCs (`bt[1..4]`) and the
+  `vgpu_blt_stats` call/mutex in `vgpuBltSource`; `bt[0]` (fast_run
+  pipelining) always runs. `Stats=0` logs `vgpu: stats off (timing
+  skipped)` and emits no blt stats lines.
+- A/B (same probe, 2 trials/mode):
+
+| mode | trials | fps | interval mean / p50 / p99 ms | call mean / p50 ms | blt stats lines |
+|---|---:|---:|---|---:|---:|
+| `Stats` off | 2 | 62.71 | 15.92 / 15.92 / 16.43 | 1.16 / 1.12 | 0 |
+| `Stats` on | 2 | 63.03 | 15.86 / 15.92 / 16.42 | 1.18 / 1.14 | 3 |
+
+  Neutral within noise (sleep-capped probe). Direct microbenchmark: QPC
+  **15.4 ns/op**, SRWLOCK lock/unlock **9.3 ns/op**, four QPCs + one
+  lock/unlock **70.5 ns/frame** (plus the vgpu_blt_stats float/array
+  bookkeeping ≈ 70–90 ns/frame skipped when `Stats=0`). Default stays
+  `Stats=1` so the historical ODS timing logs remain available for
+  diagnostics/parity; `Stats=0` is the opt-out.
+
+### #8 two-thread parallel copy for frames ≥ 4 MB — evaluated, skipped
+
+- Guest CPU probe (`probe_thread_copy.exe`, Win32 threads, AVX2 row
+  copy, 3 rotating source + 3 destination buffers per size so the
+  working set exceeds L3 like the UMD 3-slot rings; p50 µs / payload
+  GB/s):
+
+| frame | bytes | 1 thread | 2 threads | speedup |
+|---|---:|---:|---:|---:|
+| 1024×1024 (4 MB) | 4,194,304 | 64.5 µs / 65.03 GB/s | 38.2 µs / 109.80 GB/s | 1.69× |
+| 2560×1440 (1440p) | 14,745,600 | 852.0 µs / 17.31 GB/s | 851.2 µs / 17.32 GB/s | 1.00× |
+| 3840×2160 (4K) | 33,177,600 | 2344.2 µs / 14.15 GB/s | 2269.5 µs / 14.62 GB/s | 1.03× |
+
+- At the ≥1440p targets single-thread AVX2 copy already saturates guest
+  memory bandwidth (working set > L3; 2 threads give ≤3 %, within noise).
+  Only the cache-resident 4 MB case gains (≈26 µs/frame at 63 FPS
+  present cadence), which is not worth a persistent-thread worker and
+  its synchronization/teardown risk in the present path. **Not
+  implemented**; kept as a documented negative result.
+
+- Raw data/scripts: scratch `phaseD_bench/` (`probe_thread_copy.cpp`,
+  `probe_phaseD_overhead.cpp`, `phased_ab.py`); results
+  `20261231_step_9130_ab`, `..._overhead`, `..._stock_p1`.

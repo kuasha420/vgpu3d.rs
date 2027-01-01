@@ -332,3 +332,63 @@ with both new knobs **default OFF**:
   `pkg_9129` = `pkg_9128` + UMD/INF, signed, installed as `oem33.inf`;
   `pkg_9128` (`oem32.inf`) rollback; guest green on 9129, tree clean on
   `vgpu3d.rs`, not pushed.
+
+## Phase D target-cpu, desc cache and stats gating — shipped as 1.0.26361.9130
+
+Phase D (#10/#9/#11, with #8 evaluated and skipped) of `rust-perf-options.md`
+is implemented in `rust/.cargo/config.toml`,
+`rust/vgpu3d-umd/src/{blt,fb,stats,config}.rs` (code commit `82608de`;
+release INF/docs commit):
+
+- **#10 `target-cpu=x86-64-v2` (build flag):** `rust/.cargo/config.toml`
+  adds `-C target-cpu=x86-64-v2` for `x86_64-pc-windows-gnu` (UMD/tools);
+  runtime `is_x86_feature_detected!("avx2")` gates unchanged. Guest has
+  AVX2 (AVX2 kernels run, P1/P2 pass), so v2 (SSE4.2/POPCNT) is safe.
+  Codegen: SSE4.1/4.2-class instructions 13 → 35; stock-`x86-64` rebuild
+  of the 9130 tree (temporary 9131 test build) 118,871 instructions /
+  624,128 B vs v2 118,196 / 622,080 B; adds pminsd/pmaxsd, pinsrd,
+  pextrd, pcmpeqq, phminposuw, blendvpd, pmovzx*, vinserti128/f128.
+  P1 A/B stock vs v2 (2 trials, separate boots): stock dwm
+  125.094/125.904, flip 1415.88/1405.88, fence p50 24/23 µs; v2
+  124.98/125.97, flip 1484.85/1464.89, fence p50 21.84/25.82 µs
+  (+4.9 %/+4.2 % flip, directional, host load differed; no regression).
+- **#9 per-resource `D3D11_TEXTURE2D_DESC` cache (`BltDescCache` /
+  `VGPU_BLT_DESC_CACHE`, default on):** 8-slot `(TRITON_RESOURCE,
+  resource)` cache in `fb.rs` shared by `vgpuBltSource` and
+  `fb_present_locked`; shape-checked against the live resource
+  (Width/Height/Format/SampleDesc.Count) and invalidated in
+  `blt::release_source` (called by `tritonDestroyResource`) so swapchain
+  changes/recycled addresses cannot go stale. Host test
+  `desc_cache_round_trip_shape_check_and_invalidate` (umd 68/68). A/B
+  (windowed Present1 probe, sleep-capped ~63 FPS) neutral: off 62.95 FPS,
+  call 1.19/1.17 ms; on 62.87 FPS, 1.19/1.16 ms. Microbench: QI+GetDesc+
+  Release 29.5 ns vs cached lookup 10.0 ns → **~19.5 ns/frame saved**;
+  kept default on.
+- **#11 `Stats` / `VGPU_STATS` (default on) gates timing-only QPCs +
+  `vgpu_blt_stats`:** `stats::stats_enabled()` gates `bt[1..4]` and the
+  stats call/mutex in `vgpuBltSource`; `bt[0]` (fast_run pipelining)
+  always runs. A/B neutral (off 62.71 FPS / call 1.16 ms / 0 stats lines
+  + `vgpu: stats off (timing skipped)`; on 63.03 FPS / 1.18 ms / 3 lines).
+  Microbench: QPC 15.4 ns, SRWLOCK 9.3 ns, 4 QPC + lock 70.5 ns/frame
+  (≈70–90 ns/frame skipped with `Stats=0`). Default stays on to keep the
+  historical ODS diagnostics; `Stats=0` is the opt-out.
+- **#8 two-thread copy ≥ 4 MB — evaluated, skipped:** guest probe with 3
+  rotating src/dst buffers: 4 MB 64.5 → 38.2 µs (1.69×, cache-resident),
+  1440p 852.0 → 851.2 µs (1.00×), 4K 2344.2 → 2269.5 µs (1.03×). At
+  ≥1440p single-thread AVX2 already saturates memory bandwidth; the only
+  win is cache-resident 4 MB (~26 µs/frame) and does not justify a
+  persistent worker thread in the present path. Documented in
+  `docs/RUST-BOTTLENECK-BENCH.md` (Phase D); not implemented.
+- **Verification:** abi 3/3, umd 68/68 (1 new desc-cache test, config
+  tests extended), xtask 6/6; clippy windows-gnu `--all-targets -D
+  warnings` clean; `SKIP_BUILD=1 build/rust_ci.sh` clean; unsafe budget
+  54 files **445 blocks / 377 unsafe fns / 3 impls** (was 440/376/3;
+  `fb.rs` +5/+1; generated ABI 2415/2459); `check_patches.sh` → `patches
+  ok` (no C/ABI changes this phase; m1/p4 unchanged). A/B artifacts:
+  `results/20261231_step_9130_ab`, `..._overhead`, `..._stock_p1`.
+- **Release:** UMD 622,080 B md5 `E200E226DE22D31E92DFC40A6474971D`, 45
+  exports; Venus `0310ABA6…`, KMD `151117E9…`, DXVK unchanged;
+  `pkg_9130` = `pkg_9129` + UMD/INF, signed, installed as `oem34.inf`;
+  `pkg_9129` (`oem33.inf`) rollback; guest green on 9130, tree clean on
+  `vgpu3d.rs`, not pushed. Qualification in `docs/RUST-PARITY-REPORT.md`
+  (Step 9130).

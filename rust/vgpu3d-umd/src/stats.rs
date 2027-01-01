@@ -38,6 +38,13 @@ pub fn stats_every() -> u32 {
     crate::config::config().stats_every
 }
 
+/// Whether hot-path timing collection is enabled (`Stats` / `VGPU_STATS`,
+/// default on). When off, `vgpuBltSource` skips its four timing-only QPCs and
+/// the `vgpu_blt_stats` call; the QPC that feeds `fast_run` pipelining stays.
+pub fn stats_enabled() -> bool {
+    crate::config::config().stats
+}
+
 #[no_mangle]
 pub extern "C" fn vgpu_stats_every() -> u32 {
     stats_every()
