@@ -56,7 +56,9 @@ Both platforms: Windows 11 Enterprise LTSC guest, 24 GiB RAM, RDP session at 192
 `Scanout = blob`. Numbers come from the guest gate/perf suite and `vgpu_bench`; noisy
 trials under host load are noted.
 
-### Against the upstream baseline (`1.0.26361.9004`)
+### Against the upstream baseline (`1.0.26361.9004`) — AMD iGPU
+
+The upstream-baseline comparison below was measured on the AMD iGPU platform.
 
 | Benchmark | API | Upstream `9004` | Current (`1.0.26361.9133` class) | Gain |
 |---|---|---:|---:|---:|
@@ -288,6 +290,12 @@ tools/      host and Windows helper scripts
 
 Coding, performance work and qualification were done primarily with
 **DeepSeek V4.1 Flash 1214**, with **Gemini Neon** as secondary opinion critic.
+
+## Issues and pull requests
+
+The project accepts pull requests and issue reports, provided the maintainer has the
+hardware to test them. The author holds hardware covering AMD RDNA2, AMD RDNA3, and
+NVIDIA Blackwell.
 
 ## Licence
 
