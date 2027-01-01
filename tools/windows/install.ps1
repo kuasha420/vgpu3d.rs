@@ -102,8 +102,13 @@ if (-not $cert) {
 }
 $cer = Join-Path $env:TEMP 'vgpu-test.cer'
 Export-Certificate -Cert $cert -FilePath $cer | Out-Null
-Import-Certificate -FilePath $cer -CertStoreLocation Cert:\LocalMachine\Root | Out-Null
-Import-Certificate -FilePath $cer -CertStoreLocation Cert:\LocalMachine\TrustedPublisher | Out-Null
+# Use certutil -addstore -f instead of PKI Import-Certificate: Windows 11 24H2+ raises
+# E_ACCESSDENIED (0x80070005) on Import-Certificate into LocalMachine\Root from headless
+# SSH / QGA / WinRM / Session-0 shells even when elevated as Administrator or SYSTEM.
+& certutil.exe -addstore -f Root $cer | Out-Null
+if ($LASTEXITCODE -ne 0) { Fail "certutil -addstore Root failed ($LASTEXITCODE)." }
+& certutil.exe -addstore -f TrustedPublisher $cer | Out-Null
+if ($LASTEXITCODE -ne 0) { Fail "certutil -addstore TrustedPublisher failed ($LASTEXITCODE)." }
 
 # --- 3. sign + catalog ---------------------------------------------------------------
 Step 'Signing driver binary'
