@@ -46,10 +46,15 @@ virtio-win lineage; Triton/Mesa (Venus) and DXVK stay upstream C/C++ with patche
 
 ## Performance
 
-Test platform: AMD Ryzen 7 9700X with integrated RDNA2 GPU (Mesa RADV / Venus), Ubuntu
-26.04 host, QEMU/KVM; Windows 11 Enterprise LTSC guest, 24 GiB RAM, RDP session at
-1920×1080, `Scanout = blob`. Numbers come from the guest gate/perf suite and
-`vgpu_bench`; noisy trials under host load are noted.
+Tested platforms:
+- **AMD iGPU:** AMD Ryzen 7 9700X with integrated AMD Radeon Graphics (RDNA2, gfx1036),
+  Mesa RADV / Venus, Ubuntu 26.04 host, QEMU/KVM.
+- **NVIDIA GPU:** NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition, NVIDIA Vulkan
+  ICD (driver 620.85.02), Ubuntu 26.04 host, QEMU/KVM, `virtio-vga-gl.hostmem=4G`.
+
+Both platforms: Windows 11 Enterprise LTSC guest, 24 GiB RAM, RDP session at 1920×1080,
+`Scanout = blob`. Numbers come from the guest gate/perf suite and `vgpu_bench`; noisy
+trials under host load are noted.
 
 ### Against the upstream baseline (`1.0.26361.9004`)
 
@@ -66,6 +71,25 @@ Test platform: AMD Ryzen 7 9700X with integrated RDNA2 GPU (Mesa RADV / Venus), 
 | full 27-metric suite wall time | — | 58.8 s | **6.8 s** | 8.6× |
 
 Full tables: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
+Benchmark sources for the FPS figures:
+- `vgpu_bench.exe` — guest 27-metric suite (`src/umd/vgpu_bench/vgpu_bench.cpp`,
+  run by `tests/bench9090.py`): `d3d11_3d_flip_720p` = 720p D3D11 flip-model
+  present chain.
+- Geeks3D GpuTest 0.7.0 OpenGL benchmarks — FurMark (GL 2.1/3.2), TessMark (GL 4.0),
+  GiMark (GL 3.3), 1920×1080, 10 s benchmark mode; AvgFPS read from GpuTest's scores CSV.
+
+### Platform comparison — 1.0.26361.9134 qualification build
+
+| Benchmark | NVIDIA RTX PRO 6000 Blackwell Max-Q | AMD Radeon Graphics (Ryzen 7 9700X iGPU) | NVIDIA / AMD |
+|---|---:|---:|---:|
+| GpuTest FurMark | **171 FPS** | 9 FPS | 19.0× |
+| GpuTest TessMark | **217 FPS** | 66 FPS | 3.29× |
+| GpuTest GiMark | **135 FPS** | 25 FPS | 5.40× |
+| `vgpu_bench` `d3d11_3d_flip_720p` | **2555 / 2929 FPS** | 1367 / 1459 FPS | 1.87× / 2.00× |
+
+NVIDIA numbers were measured with a co-resident serving container holding ~87 GB per
+GPU but idle; under active decode, G1 fell to 102/78/69 FPS.
 
 ### Rust-era gains (qualified builds)
 
