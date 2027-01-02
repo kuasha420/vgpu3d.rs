@@ -159,6 +159,189 @@ pub(crate) unsafe fn retire_pending() {
     }
 }
 
+/// Maximum cached single-sample MSAA resolve textures across active devices.
+const RESOLVE_CACHE_CAP: usize = 4;
+
+struct ResolveEntry {
+    dev: usize,
+    width: u32,
+    height: u32,
+    format: tr::DXGI_FORMAT,
+    tex: usize, // *mut tr::ID3D11Texture2D
+}
+
+struct ResolveCache {
+    entries: Vec<ResolveEntry>,
+}
+
+impl ResolveCache {
+    const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    fn find(
+        &self,
+        dev: usize,
+        width: u32,
+        height: u32,
+        format: tr::DXGI_FORMAT,
+    ) -> Option<usize> {
+        self.entries
+            .iter()
+            .find(|e| e.dev == dev && e.width == width && e.height == height && e.format == format)
+            .map(|e| e.tex)
+    }
+
+    fn push_with_cap(&mut self, entry: ResolveEntry, cap: usize) -> Option<ResolveEntry> {
+        let evicted = if self.entries.len() >= cap {
+            Some(self.entries.remove(0))
+        } else {
+            None
+        };
+        self.entries.push(entry);
+        evicted
+    }
+
+    fn drain_device(&mut self, dev: usize) -> Vec<ResolveEntry> {
+        let mut dropped = Vec::new();
+        let mut kept = Vec::with_capacity(self.entries.len());
+        for e in self.entries.drain(..) {
+            if e.dev == dev {
+                dropped.push(e);
+            } else {
+                kept.push(e);
+            }
+        }
+        self.entries = kept;
+        dropped
+    }
+}
+
+static RESOLVE_CACHE: Mutex<ResolveCache> = Mutex::new(ResolveCache::new());
+
+/// Concrete DXGI format passed to `ID3D11DeviceContext::ResolveSubresource`
+/// (resolving a `TYPELESS` texture requires a concrete typed format).
+fn msaa_resolve_format(f: tr::DXGI_FORMAT) -> tr::DXGI_FORMAT {
+    match f {
+        winapi::DXGI_FORMAT_R8G8B8A8_TYPELESS => winapi::DXGI_FORMAT_R8G8B8A8_UNORM,
+        winapi::DXGI_FORMAT_B8G8R8A8_TYPELESS => winapi::DXGI_FORMAT_B8G8R8A8_UNORM,
+        winapi::DXGI_FORMAT_B8G8R8X8_TYPELESS => winapi::DXGI_FORMAT_B8G8R8X8_UNORM,
+        winapi::DXGI_FORMAT_R10G10B10A2_TYPELESS => winapi::DXGI_FORMAT_R10G10B10A2_UNORM,
+        winapi::DXGI_FORMAT_R16G16B16A16_TYPELESS => winapi::DXGI_FORMAT_R16G16B16A16_FLOAT,
+        other => other,
+    }
+}
+
+fn release_resolve_entries(entries: Vec<ResolveEntry>) {
+    for entry in entries {
+        // SAFETY: each cached `tex` is an owning COM ID3D11Texture2D pointer
+        // returned by `create_texture2d(...).into_raw()`.
+        let ptr =
+            unsafe { ComPtr::<crate::com::D3d11Texture2D>::from_raw(entry.tex as *mut c_void) };
+        drop(ptr);
+    }
+}
+
+fn purge_resolve_from(cache_mutex: &Mutex<ResolveCache>, dev: usize) {
+    let dropped = {
+        let mut cache = cache_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        cache.drain_device(dev)
+    };
+    release_resolve_entries(dropped);
+}
+
+fn purge_resolve_for_device(dev: usize) {
+    purge_resolve_from(&RESOLVE_CACHE, dev);
+}
+
+fn cache_insert_or_reuse(
+    cache_mutex: &Mutex<ResolveCache>,
+    dev: usize,
+    width: u32,
+    height: u32,
+    format: tr::DXGI_FORMAT,
+    tx: ComPtr<crate::com::D3d11Texture2D>,
+) -> Option<ComPtr<crate::com::D3d11Texture2D>> {
+    let mut evicted = None;
+    let mut redundant = None;
+    let returned = {
+        let mut cache = cache_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = cache.find(dev, width, height, format) {
+            // Another thread raced ahead and populated the slot; AddRef it and
+            // drop our redundant allocation after releasing the lock.
+            redundant = Some(tx);
+            // SAFETY: cache lock keeps `existing` alive while we AddRef it.
+            unsafe {
+                ComPtr::<crate::com::D3d11Texture2D>::add_ref_from_raw(existing as *mut c_void)
+            }
+        } else {
+            let raw = tx.raw();
+            // SAFETY: `tx` is alive and we hold the cache lock; AddRef one
+            // reference for the cache entry and return `tx` to the caller.
+            let cache_owner =
+                unsafe { ComPtr::<crate::com::D3d11Texture2D>::add_ref_from_raw(raw) };
+            let Some(cache_owner) = cache_owner else {
+                return Some(tx);
+            };
+            evicted = cache.push_with_cap(
+                ResolveEntry {
+                    dev,
+                    width,
+                    height,
+                    format,
+                    tex: cache_owner.into_raw() as usize,
+                },
+                RESOLVE_CACHE_CAP,
+            );
+            Some(tx)
+        }
+    };
+    drop(redundant);
+    if let Some(entry) = evicted {
+        release_resolve_entries(vec![entry]);
+    }
+    returned
+}
+
+unsafe fn acquire_resolve_texture(
+    p_d: *mut tr::TRITON_DEVICE,
+    p_dev1: *mut tr::ID3D11Device1,
+    width: u32,
+    height: u32,
+    format: tr::DXGI_FORMAT,
+) -> Option<ComPtr<crate::com::D3d11Texture2D>> {
+    let dev = p_d as usize;
+    {
+        let cache = RESOLVE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = cache.find(dev, width, height, format) {
+            // SAFETY: cache lock keeps `existing` alive while we AddRef it.
+            return unsafe {
+                ComPtr::<crate::com::D3d11Texture2D>::add_ref_from_raw(existing as *mut c_void)
+            };
+        }
+    }
+    // SAFETY: zero-initialises a POD D3D11_TEXTURE2D_DESC.
+    let mut rd: tr::D3D11_TEXTURE2D_DESC = unsafe { zeroed() };
+    rd.Width = width;
+    rd.Height = height;
+    rd.MipLevels = 1;
+    rd.ArraySize = 1;
+    rd.Format = format;
+    rd.SampleDesc.Count = 1;
+    rd.SampleDesc.Quality = 0;
+    rd.Usage = winapi::D3D11_USAGE_DEFAULT;
+    rd.BindFlags = 0;
+    rd.CPUAccessFlags = 0;
+    rd.MiscFlags = 0;
+    // SAFETY: p_dev1 is the live ID3D11Device1 and rd describes a valid 1x texture.
+    let Ok(tx) = (unsafe { crate::com::create_texture2d(p_dev1, &rd) }) else {
+        return None;
+    };
+    cache_insert_or_reuse(&RESOLVE_CACHE, dev, width, height, format, tx)
+}
+
 /// Called from `vgpuFbDeviceDestroy(p_d)` before `DestroyDevice` frees the
 /// device: retry each pending dealloc for `p_d` a bounded number of times,
 /// then unconditionally drop every entry for `p_d`. Leaking a KMT handle at
@@ -168,6 +351,7 @@ pub(crate) unsafe fn purge_device(p_d: *mut tr::TRITON_DEVICE) {
     if p_d.is_null() {
         return;
     }
+    purge_resolve_for_device(p_d as usize);
     let _drain = drain_lock();
     let dev = p_d as usize;
     let mine = {
@@ -849,7 +1033,8 @@ pub unsafe extern "C" fn vgpuBltSource(
     }
     let format = PixelFormat::classify(d.Format);
     let swizzle = format.needs_swizzle();
-    if d.SampleDesc.Count != 1 || !format.is_supported() {
+    let needs_msaa_resolve = d.SampleDesc.Count > 1;
+    if d.SampleDesc.Count == 0 || !format.is_supported() {
         static N: AtomicI32 = AtomicI32::new(0);
         if inc_guarded(&N, 3) {
             tr_log!(
@@ -860,6 +1045,33 @@ pub unsafe extern "C" fn vgpuBltSource(
         }
         return 0;
     }
+    let resolve_fmt = msaa_resolve_format(d.Format);
+    // Owning COM reference keeps the resolve texture alive across CTX_LOCK
+    // even if another thread evicts it from RESOLVE_CACHE or purges the device.
+    let resolve_owner = if needs_msaa_resolve {
+        // SAFETY: p_d and p_dev1 are live; returns an owning AddRef'd ComPtr.
+        match unsafe { acquire_resolve_texture(p_d, p_dev1, d.Width, d.Height, resolve_fmt) } {
+            Some(tx) => Some(tx),
+            None => {
+                static N: AtomicI32 = AtomicI32::new(0);
+                if inc_guarded(&N, 3) {
+                    tr_log!(
+                        "vgpu: blt source: MSAA resolve alloc failed {}x{} fmt={} samples={}",
+                        d.Width,
+                        d.Height,
+                        d.Format,
+                        d.SampleDesc.Count
+                    );
+                }
+                return 0;
+            }
+        }
+    } else {
+        None
+    };
+    let resolve_tex = resolve_owner
+        .as_ref()
+        .map_or(core::ptr::null_mut(), |tx| tx.raw() as *mut tr::ID3D11Resource);
 
     if src.vgpuCoherentW != d.Width || src.vgpuCoherentH != d.Height || src.hVgpuCoherent[0] == 0 {
         // SAFETY: p_d is the live device and src is the borrowed resource.
@@ -898,6 +1110,8 @@ pub unsafe extern "C" fn vgpuBltSource(
         let mut sd = d;
         sd.MipLevels = 1;
         sd.ArraySize = 1;
+        sd.SampleDesc.Count = 1;
+        sd.SampleDesc.Quality = 0;
         sd.Usage = winapi::D3D11_USAGE_STAGING;
         sd.BindFlags = 0;
         sd.CPUAccessFlags = winapi::D3D11_CPU_ACCESS_READ;
@@ -1026,6 +1240,19 @@ pub unsafe extern "C" fn vgpuBltSource(
     // the worker and a concurrent present are not stalled by the memcpy.
     {
         let _ctx = crate::fb::lock_ctx();
+        let effective_src = if needs_msaa_resolve {
+            // SAFETY: ctx, resolve_tex, and copy_src are live under CTX_LOCK.
+            if let Some(resolve) = unsafe { (*(*ctx).lpVtbl).ResolveSubresource } {
+                // SAFETY: resolve is ctx's ResolveSubresource vtable slot and
+                // resolve_tex/copy_src are live under CTX_LOCK.
+                unsafe { resolve(ctx, resolve_tex, 0, copy_src, 0, resolve_fmt) };
+                resolve_tex
+            } else {
+                return 0;
+            }
+        } else {
+            copy_src
+        };
         // SAFETY: ctx is the live ID3D11DeviceContext1; read vtable slot.
         let copy_sub = unsafe { (*(*ctx).lpVtbl).CopySubresourceRegion };
         if let Some(copy) = copy_sub {
@@ -1052,7 +1279,7 @@ pub unsafe extern "C" fn vgpuBltSource(
                     dst_x,
                     dst_y,
                     0,
-                    copy_src,
+                    effective_src,
                     0,
                     box_ptr,
                 );
@@ -1524,6 +1751,187 @@ mod tests {
         let len_4bpp = 5 * 96 + 10 * 4;
         assert!(src_end <= len_8bpp);
         assert!(src_end > len_4bpp);
+    }
+
+    #[test]
+    fn msaa_resolve_format_converts_typeless_and_preserves_concrete() {
+        assert_eq!(
+            msaa_resolve_format(winapi::DXGI_FORMAT_R8G8B8A8_TYPELESS),
+            winapi::DXGI_FORMAT_R8G8B8A8_UNORM
+        );
+        assert_eq!(
+            msaa_resolve_format(winapi::DXGI_FORMAT_B8G8R8A8_TYPELESS),
+            winapi::DXGI_FORMAT_B8G8R8A8_UNORM
+        );
+        assert_eq!(
+            msaa_resolve_format(winapi::DXGI_FORMAT_B8G8R8X8_TYPELESS),
+            winapi::DXGI_FORMAT_B8G8R8X8_UNORM
+        );
+        assert_eq!(
+            msaa_resolve_format(winapi::DXGI_FORMAT_R10G10B10A2_TYPELESS),
+            winapi::DXGI_FORMAT_R10G10B10A2_UNORM
+        );
+        assert_eq!(
+            msaa_resolve_format(winapi::DXGI_FORMAT_R16G16B16A16_TYPELESS),
+            winapi::DXGI_FORMAT_R16G16B16A16_FLOAT
+        );
+        assert_eq!(
+            msaa_resolve_format(winapi::DXGI_FORMAT_B8G8R8A8_UNORM),
+            winapi::DXGI_FORMAT_B8G8R8A8_UNORM
+        );
+    }
+
+    #[repr(C)]
+    struct FakeResolveTex {
+        vtbl: *const crate::com::UnknownVtbl,
+        refs: AtomicU32,
+        lock_ptr: *const Mutex<ResolveCache>,
+        released_while_locked: core::sync::atomic::AtomicBool,
+    }
+
+    unsafe extern "system" fn fake_resolve_qi(
+        _this: *mut c_void,
+        _iid: *const winapi::Guid,
+        _out: *mut *mut c_void,
+    ) -> winapi::HRESULT {
+        crate::error::Hr::E_NOINTERFACE.raw()
+    }
+
+    unsafe extern "system" fn fake_resolve_add_ref(this: *mut c_void) -> u32 {
+        // SAFETY: test passes a live FakeResolveTex pointer.
+        let obj = unsafe { &*(this as *const FakeResolveTex) };
+        obj.refs.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    unsafe extern "system" fn fake_resolve_release(this: *mut c_void) -> u32 {
+        // SAFETY: test passes a live FakeResolveTex pointer.
+        let obj = unsafe { &*(this as *const FakeResolveTex) };
+        if !obj.lock_ptr.is_null() {
+            // SAFETY: test keeps the Mutex alive until after all drops.
+            let m = unsafe { &*obj.lock_ptr };
+            if m.try_lock().is_err() {
+                obj.released_while_locked.store(true, Ordering::SeqCst);
+            }
+        }
+        obj.refs.fetch_sub(1, Ordering::SeqCst).saturating_sub(1)
+    }
+
+    static FAKE_RESOLVE_VTBL: crate::com::UnknownVtbl = crate::com::UnknownVtbl {
+        query_interface: Some(fake_resolve_qi),
+        add_ref: Some(fake_resolve_add_ref),
+        release: Some(fake_resolve_release),
+    };
+
+    fn fake_resolve_tex(
+        lock_ptr: *const Mutex<ResolveCache>,
+    ) -> Box<FakeResolveTex> {
+        Box::new(FakeResolveTex {
+            vtbl: &FAKE_RESOLVE_VTBL,
+            refs: AtomicU32::new(1),
+            lock_ptr,
+            released_while_locked: core::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    fn as_tex_ptr(obj: &FakeResolveTex) -> ComPtr<crate::com::D3d11Texture2D> {
+        // SAFETY: `obj` begins with a valid UnknownVtbl and starts with refcount 1.
+        unsafe {
+            ComPtr::<crate::com::D3d11Texture2D>::from_raw(obj as *const FakeResolveTex as *mut c_void)
+        }
+        .unwrap()
+    }
+
+    #[test]
+    fn resolve_cache_key_match_cap_eviction_and_purge() {
+        let fmt = winapi::DXGI_FORMAT_B8G8R8A8_UNORM;
+        let mut cache = ResolveCache::new();
+        for i in 0..RESOLVE_CACHE_CAP {
+            let evicted = cache.push_with_cap(
+                ResolveEntry {
+                    dev: 1,
+                    width: 100 + i as u32,
+                    height: 100,
+                    format: fmt,
+                    tex: i + 1,
+                },
+                RESOLVE_CACHE_CAP,
+            );
+            assert!(evicted.is_none());
+        }
+        assert_eq!(cache.find(1, 100, 100, fmt), Some(1));
+        assert_eq!(cache.find(2, 100, 100, fmt), None);
+        assert_eq!(cache.find(1, 100, 101, fmt), None);
+        assert_eq!(
+            cache.find(1, 100, 100, winapi::DXGI_FORMAT_R8G8B8A8_UNORM),
+            None
+        );
+        // Pushing beyond cap FIFO-evicts the oldest entry (100x100, tex=1).
+        let evicted = cache
+            .push_with_cap(
+                ResolveEntry {
+                    dev: 2,
+                    width: 200,
+                    height: 200,
+                    format: fmt,
+                    tex: 99,
+                },
+                RESOLVE_CACHE_CAP,
+            )
+            .unwrap();
+        assert_eq!(evicted.tex, 1);
+        assert_eq!(cache.find(1, 100, 100, fmt), None);
+        assert_eq!(cache.find(2, 200, 200, fmt), Some(99));
+
+        // Purging dev 1 removes only dev 1 entries and preserves dev 2.
+        let dropped = cache.drain_device(1);
+        assert_eq!(dropped.len(), RESOLVE_CACHE_CAP - 1);
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.find(2, 200, 200, fmt), Some(99));
+    }
+
+    #[test]
+    fn resolve_cache_race_dedup_evicts_and_releases_outside_lock() {
+        let cache = Mutex::new(ResolveCache::new());
+        let lock_ptr = &cache as *const Mutex<ResolveCache>;
+        let fmt = winapi::DXGI_FORMAT_B8G8R8A8_UNORM;
+
+        // First insert caches tex0 (caller + cache => refs=2).
+        let tex0 = fake_resolve_tex(lock_ptr);
+        let held0 = cache_insert_or_reuse(&cache, 10, 64, 64, fmt, as_tex_ptr(&tex0)).unwrap();
+        assert_eq!(tex0.refs.load(Ordering::SeqCst), 2);
+
+        // Racing insert for same key returns AddRef'd tex0 (refs=3) and drops
+        // redundant allocation outside the lock (refs=0, released_while_locked=false).
+        let redundant = fake_resolve_tex(lock_ptr);
+        let held0_dup =
+            cache_insert_or_reuse(&cache, 10, 64, 64, fmt, as_tex_ptr(&redundant)).unwrap();
+        assert_eq!(held0_dup.raw(), held0.raw());
+        assert_eq!(tex0.refs.load(Ordering::SeqCst), 3);
+        assert_eq!(redundant.refs.load(Ordering::SeqCst), 0);
+        assert!(!redundant.released_while_locked.load(Ordering::SeqCst));
+        drop(held0_dup);
+        drop(held0);
+        assert_eq!(tex0.refs.load(Ordering::SeqCst), 1); // owned by cache
+
+        // Fill up to cap with dev 20 entries so next insert evicts tex0 outside lock.
+        let mut others = Vec::new();
+        for i in 0..RESOLVE_CACHE_CAP {
+            let t = fake_resolve_tex(lock_ptr);
+            let h = cache_insert_or_reuse(&cache, 20, 128 + i as u32, 64, fmt, as_tex_ptr(&t))
+                .unwrap();
+            drop(h);
+            assert_eq!(t.refs.load(Ordering::SeqCst), 1);
+            others.push(t);
+        }
+        assert_eq!(tex0.refs.load(Ordering::SeqCst), 0);
+        assert!(!tex0.released_while_locked.load(Ordering::SeqCst));
+
+        // Purging dev 20 releases all remaining cached textures outside lock.
+        purge_resolve_from(&cache, 20);
+        for t in &others {
+            assert_eq!(t.refs.load(Ordering::SeqCst), 0);
+            assert!(!t.released_while_locked.load(Ordering::SeqCst));
+        }
     }
 
     #[test]
