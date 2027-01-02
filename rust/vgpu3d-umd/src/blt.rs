@@ -159,6 +159,133 @@ pub(crate) unsafe fn retire_pending() {
     }
 }
 
+/// Maximum cached single-sample MSAA resolve textures across active devices.
+const RESOLVE_CACHE_CAP: usize = 4;
+
+struct ResolveEntry {
+    dev: usize,
+    width: u32,
+    height: u32,
+    format: tr::DXGI_FORMAT,
+    tex: usize, // *mut tr::ID3D11Texture2D
+}
+
+static RESOLVE_CACHE: Mutex<Vec<ResolveEntry>> = Mutex::new(Vec::new());
+
+/// Concrete DXGI format passed to `ID3D11DeviceContext::ResolveSubresource`
+/// (resolving a `TYPELESS` texture requires a concrete typed format).
+fn msaa_resolve_format(f: tr::DXGI_FORMAT) -> tr::DXGI_FORMAT {
+    match f {
+        winapi::DXGI_FORMAT_R8G8B8A8_TYPELESS => winapi::DXGI_FORMAT_R8G8B8A8_UNORM,
+        winapi::DXGI_FORMAT_B8G8R8A8_TYPELESS => winapi::DXGI_FORMAT_B8G8R8A8_UNORM,
+        winapi::DXGI_FORMAT_B8G8R8X8_TYPELESS => winapi::DXGI_FORMAT_B8G8R8X8_UNORM,
+        winapi::DXGI_FORMAT_R10G10B10A2_TYPELESS => winapi::DXGI_FORMAT_R10G10B10A2_UNORM,
+        winapi::DXGI_FORMAT_R16G16B16A16_TYPELESS => winapi::DXGI_FORMAT_R16G16B16A16_FLOAT,
+        other => other,
+    }
+}
+
+fn release_resolve_entries(entries: Vec<ResolveEntry>) {
+    for entry in entries {
+        // SAFETY: each cached `tex` is an owning COM ID3D11Texture2D pointer
+        // returned by `create_texture2d(...).into_raw()`.
+        let ptr =
+            unsafe { ComPtr::<crate::com::D3d11Texture2D>::from_raw(entry.tex as *mut c_void) };
+        drop(ptr);
+    }
+}
+
+fn purge_resolve_for_device(dev: usize) {
+    let mut dropped = Vec::new();
+    {
+        let mut cache = RESOLVE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut kept = Vec::with_capacity(cache.len());
+        for e in cache.drain(..) {
+            if e.dev == dev {
+                dropped.push(e);
+            } else {
+                kept.push(e);
+            }
+        }
+        *cache = kept;
+    }
+    release_resolve_entries(dropped);
+}
+
+unsafe fn acquire_resolve_texture(
+    p_d: *mut tr::TRITON_DEVICE,
+    p_dev1: *mut tr::ID3D11Device1,
+    width: u32,
+    height: u32,
+    format: tr::DXGI_FORMAT,
+) -> Option<ComPtr<crate::com::D3d11Texture2D>> {
+    let dev = p_d as usize;
+    {
+        let cache = RESOLVE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = cache.iter().find(|e| {
+            e.dev == dev && e.width == width && e.height == height && e.format == format
+        }) {
+            // SAFETY: cache lock keeps `e.tex` alive while we AddRef it.
+            return unsafe {
+                ComPtr::<crate::com::D3d11Texture2D>::add_ref_from_raw(e.tex as *mut c_void)
+            };
+        }
+    }
+    // SAFETY: zero-initialises a POD D3D11_TEXTURE2D_DESC.
+    let mut rd: tr::D3D11_TEXTURE2D_DESC = unsafe { zeroed() };
+    rd.Width = width;
+    rd.Height = height;
+    rd.MipLevels = 1;
+    rd.ArraySize = 1;
+    rd.Format = format;
+    rd.SampleDesc.Count = 1;
+    rd.SampleDesc.Quality = 0;
+    rd.Usage = winapi::D3D11_USAGE_DEFAULT;
+    rd.BindFlags = 0;
+    rd.CPUAccessFlags = 0;
+    rd.MiscFlags = 0;
+    // SAFETY: p_dev1 is the live ID3D11Device1 and rd describes a valid 1x texture.
+    let Ok(tx) = (unsafe { crate::com::create_texture2d(p_dev1, &rd) }) else {
+        return None;
+    };
+    let mut evicted = Vec::new();
+    let returned = {
+        let mut cache = RESOLVE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = cache.iter().find(|e| {
+            e.dev == dev && e.width == width && e.height == height && e.format == format
+        }) {
+            // Another thread raced ahead and populated the slot; AddRef it and
+            // drop our redundant allocation after releasing the lock.
+            // SAFETY: cache lock keeps `e.tex` alive while we AddRef it.
+            unsafe {
+                ComPtr::<crate::com::D3d11Texture2D>::add_ref_from_raw(e.tex as *mut c_void)
+            }
+        } else {
+            let raw = tx.raw();
+            // SAFETY: `tx` is alive and we hold the cache lock; AddRef one
+            // reference for the cache entry and return `tx` to the caller.
+            let cache_owner =
+                unsafe { ComPtr::<crate::com::D3d11Texture2D>::add_ref_from_raw(raw) };
+            let Some(cache_owner) = cache_owner else {
+                return Some(tx);
+            };
+            if cache.len() >= RESOLVE_CACHE_CAP {
+                evicted.push(cache.remove(0));
+            }
+            cache.push(ResolveEntry {
+                dev,
+                width,
+                height,
+                format,
+                tex: cache_owner.into_raw() as usize,
+            });
+            Some(tx)
+        }
+    };
+    release_resolve_entries(evicted);
+    returned
+}
+
 /// Called from `vgpuFbDeviceDestroy(p_d)` before `DestroyDevice` frees the
 /// device: retry each pending dealloc for `p_d` a bounded number of times,
 /// then unconditionally drop every entry for `p_d`. Leaking a KMT handle at
@@ -168,6 +295,7 @@ pub(crate) unsafe fn purge_device(p_d: *mut tr::TRITON_DEVICE) {
     if p_d.is_null() {
         return;
     }
+    purge_resolve_for_device(p_d as usize);
     let _drain = drain_lock();
     let dev = p_d as usize;
     let mine = {
@@ -849,7 +977,8 @@ pub unsafe extern "C" fn vgpuBltSource(
     }
     let format = PixelFormat::classify(d.Format);
     let swizzle = format.needs_swizzle();
-    if d.SampleDesc.Count != 1 || !format.is_supported() {
+    let needs_msaa_resolve = d.SampleDesc.Count > 1;
+    if d.SampleDesc.Count == 0 || !format.is_supported() {
         static N: AtomicI32 = AtomicI32::new(0);
         if inc_guarded(&N, 3) {
             tr_log!(
@@ -860,6 +989,33 @@ pub unsafe extern "C" fn vgpuBltSource(
         }
         return 0;
     }
+    let resolve_fmt = msaa_resolve_format(d.Format);
+    // Owning COM reference keeps the resolve texture alive across CTX_LOCK
+    // even if another thread evicts it from RESOLVE_CACHE or purges the device.
+    let resolve_owner = if needs_msaa_resolve {
+        // SAFETY: p_d and p_dev1 are live; returns an owning AddRef'd ComPtr.
+        match unsafe { acquire_resolve_texture(p_d, p_dev1, d.Width, d.Height, resolve_fmt) } {
+            Some(tx) => Some(tx),
+            None => {
+                static N: AtomicI32 = AtomicI32::new(0);
+                if inc_guarded(&N, 3) {
+                    tr_log!(
+                        "vgpu: blt source: MSAA resolve alloc failed {}x{} fmt={} samples={}",
+                        d.Width,
+                        d.Height,
+                        d.Format,
+                        d.SampleDesc.Count
+                    );
+                }
+                return 0;
+            }
+        }
+    } else {
+        None
+    };
+    let resolve_tex = resolve_owner
+        .as_ref()
+        .map_or(core::ptr::null_mut(), |tx| tx.raw() as *mut tr::ID3D11Resource);
 
     if src.vgpuCoherentW != d.Width || src.vgpuCoherentH != d.Height || src.hVgpuCoherent[0] == 0 {
         // SAFETY: p_d is the live device and src is the borrowed resource.
@@ -898,6 +1054,8 @@ pub unsafe extern "C" fn vgpuBltSource(
         let mut sd = d;
         sd.MipLevels = 1;
         sd.ArraySize = 1;
+        sd.SampleDesc.Count = 1;
+        sd.SampleDesc.Quality = 0;
         sd.Usage = winapi::D3D11_USAGE_STAGING;
         sd.BindFlags = 0;
         sd.CPUAccessFlags = winapi::D3D11_CPU_ACCESS_READ;
@@ -1026,6 +1184,19 @@ pub unsafe extern "C" fn vgpuBltSource(
     // the worker and a concurrent present are not stalled by the memcpy.
     {
         let _ctx = crate::fb::lock_ctx();
+        let effective_src = if needs_msaa_resolve {
+            // SAFETY: ctx, resolve_tex, and copy_src are live under CTX_LOCK.
+            if let Some(resolve) = unsafe { (*(*ctx).lpVtbl).ResolveSubresource } {
+                // SAFETY: resolve is ctx's ResolveSubresource vtable slot and
+                // resolve_tex/copy_src are live under CTX_LOCK.
+                unsafe { resolve(ctx, resolve_tex, 0, copy_src, 0, resolve_fmt) };
+                resolve_tex
+            } else {
+                return 0;
+            }
+        } else {
+            copy_src
+        };
         // SAFETY: ctx is the live ID3D11DeviceContext1; read vtable slot.
         let copy_sub = unsafe { (*(*ctx).lpVtbl).CopySubresourceRegion };
         if let Some(copy) = copy_sub {
@@ -1052,7 +1223,7 @@ pub unsafe extern "C" fn vgpuBltSource(
                     dst_x,
                     dst_y,
                     0,
-                    copy_src,
+                    effective_src,
                     0,
                     box_ptr,
                 );
@@ -1517,6 +1688,34 @@ mod tests {
         let len_4bpp = 5 * 96 + 10 * 4;
         assert!(src_end <= len_8bpp);
         assert!(src_end > len_4bpp);
+    }
+
+    #[test]
+    fn msaa_resolve_format_converts_typeless_and_preserves_concrete() {
+        assert_eq!(
+            msaa_resolve_format(winapi::DXGI_FORMAT_R8G8B8A8_TYPELESS),
+            winapi::DXGI_FORMAT_R8G8B8A8_UNORM
+        );
+        assert_eq!(
+            msaa_resolve_format(winapi::DXGI_FORMAT_B8G8R8A8_TYPELESS),
+            winapi::DXGI_FORMAT_B8G8R8A8_UNORM
+        );
+        assert_eq!(
+            msaa_resolve_format(winapi::DXGI_FORMAT_B8G8R8X8_TYPELESS),
+            winapi::DXGI_FORMAT_B8G8R8X8_UNORM
+        );
+        assert_eq!(
+            msaa_resolve_format(winapi::DXGI_FORMAT_R10G10B10A2_TYPELESS),
+            winapi::DXGI_FORMAT_R10G10B10A2_UNORM
+        );
+        assert_eq!(
+            msaa_resolve_format(winapi::DXGI_FORMAT_R16G16B16A16_TYPELESS),
+            winapi::DXGI_FORMAT_R16G16B16A16_FLOAT
+        );
+        assert_eq!(
+            msaa_resolve_format(winapi::DXGI_FORMAT_B8G8R8A8_UNORM),
+            winapi::DXGI_FORMAT_B8G8R8A8_UNORM
+        );
     }
 
     #[test]
