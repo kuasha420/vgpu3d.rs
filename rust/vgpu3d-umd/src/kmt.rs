@@ -548,6 +548,12 @@ impl Drop for TransientResource<'_> {
 /// 3. only if both fallbacks fail (device lost / escape failed) re-enumerate
 ///    the adapters, rate-limited by `REOPEN_COOLDOWN_MS`.
 fn kmt_res_info_locked(st: &mut KmtState, global: tr::D3DKMT_HANDLE) -> Option<(u32, u64)> {
+    // Fast path: check Venus's L-6-cleaned in-process export table first
+    // (<1 us) before paying D3DKMTQueryResourceInfo + D3DKMTOpenResource +
+    // D3DKMTEscape(VIOGPU_RES_INFO) + D3DKMTDestroyAllocation (~2 ms/op).
+    if let Some((rid, sz)) = venus_export_info(global) {
+        return Some((rid, sz));
+    }
     if !st.initialized {
         kmt_init_locked(st);
     }
