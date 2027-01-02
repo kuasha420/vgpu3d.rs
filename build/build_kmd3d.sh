@@ -16,7 +16,7 @@ CL="$T/cl.sh /c /kernel $OPT /Z7 /GS- /Zc:wchar_t /Gy $DEFS $INC"
 V=$S/viogpu
 SRC="$(ls $S/VirtIO/*.c) $(ls $S/VirtIO/windows/*.c 2>/dev/null)"
 SRC="$SRC $V/common/edid.cpp $V/common/viogpu_idr.cpp $V/common/viogpu_pci.cpp $V/common/viogpu_pnp_fixup.cpp $V/common/viogpu_queue.cpp $V/common/baseobj.cpp $V/common/bitops.cpp"
-SRC="$SRC $V/viogpu3d/driver.cpp $V/viogpu3d/viogpu_command.cpp $V/viogpu3d/viogpu_device.cpp $V/viogpu3d/viogpu_allocation.cpp $V/viogpu3d/viogpu_adapter.cpp $V/viogpu3d/viogpu_vidpn.cpp $R/build/kshim.c"
+SRC="$SRC $V/viogpu3d/driver.cpp $V/viogpu3d/viogpu_command.cpp $V/viogpu3d/viogpu_device.cpp $V/viogpu3d/viogpu_allocation.cpp $V/viogpu3d/viogpu_adapter.cpp $V/viogpu3d/viogpu_hostmem.cpp $V/viogpu3d/viogpu_vidpn.cpp $R/build/kshim.c"
 rm -f $O/*.obj $O/*.log
 compile() {
   f=$1; b=$(basename $f); case $f in *.cpp) M=/Tp;; *) M=/Tc;; esac

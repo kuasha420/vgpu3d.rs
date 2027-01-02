@@ -21,7 +21,7 @@ mkdir -p "$TO"
 for b in modes vgpulat vgpuvram vkmapleak vkprops vkfeat d3d11test sharetest \
          vgputest cltest gltest dsbtest blttest readbacktest d3d12test \
          d3d9test dmltest vkcompute dxrprobe tearcheck tearcheck12 tearcheckvk \
-         rttest dxrtest; do
+         rttest dxrtest vramalloc; do
   cp "$T/$b.exe" "$TO/$b.exe"
 done
 cargo build --release --offline --target x86_64-pc-windows-gnu -p vgpu3d-dcompshim "$@"

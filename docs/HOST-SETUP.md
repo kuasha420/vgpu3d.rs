@@ -58,6 +58,13 @@ Blob resources let the host access guest pages directly, so guest RAM must be sh
 `WIN11_3D.xml` already contains
 `<memoryBacking><source type="memfd"/><access mode="shared"/></memoryBacking>`.
 
+Host GPU memory reporting: install the libvirt qemu hook
+(`sudo tools/host/install-libvirt-qemu-hook.sh` and restart libvirtd) and pass the descriptor
+to the guest with stock QEMU:
+`-fw_cfg name=opt/vgpu3d/hostmem,file=/run/vgpu3d/<domain>.hostmem`. See
+`docs/HOST-MEMORY-DESCRIPTOR.md`. The descriptor is recomputed from the VM render node on every
+start (UMA vs discrete host GPU); no guest registry value is used.
+
 ## 6. Using the VM definition
 
 ```sh

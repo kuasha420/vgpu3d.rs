@@ -252,7 +252,7 @@ diff -ruN '--exclude=subprojects' '--exclude=__pycache__' a/src/virtio/neptune/t
          vd.Buffer.FirstElement = pArgs->Buffer.FirstElement;
 diff -ruN '--exclude=subprojects' '--exclude=__pycache__' a/src/virtio/neptune/triton/tritonDxgi.c b/src/virtio/neptune/triton/tritonDxgi.c
 --- a/src/virtio/neptune/triton/tritonDxgi.c	2026-11-16 18:50:37.000000000 -0800
-+++ b/src/virtio/neptune/triton/tritonDxgi.c	2027-01-01 11:52:14.067824690 -0800
++++ b/src/virtio/neptune/triton/tritonDxgi.c	2027-01-01 13:20:13.318306698 -0800
 @@ -22,6 +22,19 @@
  
  #include "tritonBlitShaders.h"
@@ -301,10 +301,45 @@ diff -ruN '--exclude=subprojects' '--exclude=__pycache__' a/src/virtio/neptune/t
   *
   * arm=FALSE              presentation blts: the pixels travel in the DMA
   *   buffer's transfer commands, not in a fenced GPU render.
-@@ -413,6 +438,18 @@
+@@ -275,10 +300,24 @@
+        * -- so the present thread SLEEPS (no spin). */
+       v = ++pD->presentFenceValue;
+       ID3D11DeviceContext4_Signal(pD->pCtx4, pD->pPresentFence, v);
++#ifndef VGPU_DXVK_INPROC
++      /* DXVK's ImmediateContext::Signal() already calls ExecuteFlush, so the
++       * in-process path must not issue a second flush here. */
+       ID3D11DeviceContext1_Flush(pD->pCtx1);
++#endif
+       pt_sig = TRITON_PT_NOW();
+       done = ID3D11Fence_GetCompletedValue(pD->pPresentFence);
+       if (done < v) {
++#ifdef VGPU_DXVK_INPROC
++         if (wait) {
++            /* DXVK's fence is not a KMD flip-gate token: do not spawn/wake
++             * its event thread before the fast feedback-slot spin below has
++             * had a chance to see completion. */
++            pFence = pD->pPresentFence;
++            ID3D11Fence_AddRef(pFence);
++         } else
++#endif
++         {
+          hEvt = tritonPresentPopEvent(pD);
+          tritonPresentDrainEvent(hEvt);
+          /* Bounded run-ahead (KMD-gated presents only): nothing else paces
+@@ -332,6 +371,7 @@
+             if (n == 1 || (n & 255) == 0)
+                TR_LOG("present-fence: arm failed #%ld (ungated)", n);
+          }
++         }
+       }
+    } else {
+       ID3D11DeviceContext1_Flush(pD->pCtx1);
+@@ -412,7 +452,56 @@
+    unsigned tr_obj0 = 0, tr_timeout = 0, tr_stale = 0;
     /* Whether a SetEventOnCompletion registration is still outstanding on
      * hEvt.  Only a wait that actually consumed the signal clears it. */
-    BOOL regOutstanding = TRUE;
+-   BOOL regOutstanding = TRUE;
++   BOOL regOutstanding = (hEvt != NULL);
 +   /* Fast present-fence spin: GetCompletedValue reads the shared monitored-
 +    * fence slot directly, while a wake on hEvt crosses the host ring and the
 +    * DPC.  A frame that finishes within ~1.5 ms (the common case for a
@@ -317,10 +352,47 @@ diff -ruN '--exclude=subprojects' '--exclude=__pycache__' a/src/virtio/neptune/t
 +             triton_pt_qpc_us() < spinEnd)
 +         YieldProcessor();
 +   }
++#ifdef VGPU_DXVK_INPROC
++   if (wait && !hEvt) {
++      /* DXVK's fence carries no KMD token: the 1.5 ms feedback-slot spin
++       * above already catches the common composited frame.  Only if the GPU
++       * is genuinely still busy do we spawn/wake DxvkFence's event thread. */
++      if (ID3D11Fence_GetCompletedValue(pFence) >= v) {
++         ID3D11Fence_Release(pFence);
++         triton_pt_account(pt_sig - pt_t0, pt_arm - pt_sig,
++                           TRITON_PT_NOW() - pt_arm, FALSE);
++         return;
++      }
++      /* A device-lost fence may never signal its event; bail out instead of
++       * waiting out the full 1 s deadline. */
++      if (ID3D11Device1_GetDeviceRemovedReason(pD->pDev1) != S_OK) {
++         ID3D11Fence_Release(pFence);
++         triton_pt_account(pt_sig - pt_t0, pt_arm - pt_sig,
++                           TRITON_PT_NOW() - pt_arm, FALSE);
++         return;
++      }
++      EnterCriticalSection(&pD->presentLock);
++      hEvt = tritonPresentPopEvent(pD);
++      tritonPresentDrainEvent(hEvt);
++      if (hEvt && SUCCEEDED(ID3D11Fence_SetEventOnCompletion(pFence, v, hEvt))) {
++         regOutstanding = TRUE;
++      } else if (hEvt) {
++         tritonPresentPushEvent(pD, hEvt, TRUE /* armed */);
++         hEvt = NULL;
++      }
++      LeaveCriticalSection(&pD->presentLock);
++      if (!hEvt) {
++         ID3D11Fence_Release(pFence);
++         triton_pt_account(pt_sig - pt_t0, pt_arm - pt_sig,
++                           TRITON_PT_NOW() - pt_arm, FALSE);
++         return;
++      }
++   }
++#endif
     while (ID3D11Fence_GetCompletedValue(pFence) < v) {
        const ULONGLONG now = GetTickCount64();
        if (now >= deadline) {
-@@ -589,6 +626,8 @@
+@@ -589,6 +678,8 @@
     PTRITON_RESOURCE dst = (PTRITON_RESOURCE)(uintptr_t)pArgs->hDstResource;
  
     if (!pD || !src) return E_INVALIDARG;
@@ -329,7 +401,7 @@ diff -ruN '--exclude=subprojects' '--exclude=__pycache__' a/src/virtio/neptune/t
     /* Pin the device for the whole present (see presentInFlight in triton.h). */
     InterlockedIncrement(&pD->presentInFlight);
     /* Windowed flip-model devices never created a primary, so the kernel
-@@ -616,12 +655,81 @@
+@@ -616,12 +707,81 @@
      * submits), composited surfaces block until the GPU finishes (DWM's
      * sampling cannot be ordered any other way).  See
      * tritonPresentFlushAndGate. */
@@ -413,7 +485,7 @@ diff -ruN '--exclude=subprojects' '--exclude=__pycache__' a/src/virtio/neptune/t
  
     /* DXGIDDICB_PRESENT (MSDN):
      *   hSrcAllocation  the rendered back buffer to present (a flip-primary
-@@ -631,11 +739,24 @@
+@@ -631,11 +791,24 @@
      *   pDXGIContext    runtime cookie threaded through unchanged. */
     DXGIDDICB_PRESENT cb;
     memset(&cb, 0, sizeof(cb));
@@ -439,7 +511,7 @@ diff -ruN '--exclude=subprojects' '--exclude=__pycache__' a/src/virtio/neptune/t
     InterlockedDecrement(&pD->presentInFlight);
     return hr;
  }
-@@ -1317,6 +1438,8 @@
+@@ -1317,6 +1490,8 @@
        (PTRITON_RESOURCE)(uintptr_t)pArgs->phSurfacesToPresent[0].hSurface;
     PTRITON_RESOURCE dst = (PTRITON_RESOURCE)(uintptr_t)pArgs->hDstResource;
     if (!src) return E_INVALIDARG;
@@ -448,7 +520,7 @@ diff -ruN '--exclude=subprojects' '--exclude=__pycache__' a/src/virtio/neptune/t
     InterlockedIncrement(&pD->presentInFlight);   /* see tritonDxgiPresent */
     if (!pD->hKMContext)
        tritonPresentEnsureKernelContext(pD);
-@@ -1333,20 +1456,102 @@
+@@ -1333,20 +1508,102 @@
      * the shared dmabuf.  Arm always -- the KMD's flip gate is keyed on the
      * token the arm submits; wait only for composited (non-primary)
      * surfaces. */
@@ -556,7 +628,7 @@ diff -ruN '--exclude=subprojects' '--exclude=__pycache__' a/src/virtio/neptune/t
     return hr;
 diff -ruN '--exclude=subprojects' '--exclude=__pycache__' a/src/virtio/neptune/triton/triton.h b/src/virtio/neptune/triton/triton.h
 --- a/src/virtio/neptune/triton/triton.h	2026-11-16 18:50:37.000000000 -0800
-+++ b/src/virtio/neptune/triton/triton.h	2026-12-31 19:17:44.006106506 -0800
++++ b/src/virtio/neptune/triton/triton.h	2027-01-01 13:20:13.319822218 -0800
 @@ -38,6 +38,7 @@
  #include <dxgiddi.h>
  
@@ -1518,7 +1590,7 @@ diff -ruN '--exclude=subprojects' '--exclude=__pycache__' a/src/virtio/neptune/t
          r->pCompanion = NULL;
 diff -ruN '--exclude=subprojects' '--exclude=__pycache__' a/src/virtio/neptune/triton/tritonResource.c b/src/virtio/neptune/triton/tritonResource.c
 --- a/src/virtio/neptune/triton/tritonResource.c	2026-11-16 18:50:37.000000000 -0800
-+++ b/src/virtio/neptune/triton/tritonResource.c	2026-12-31 19:17:44.006285181 -0800
++++ b/src/virtio/neptune/triton/tritonResource.c	2027-01-01 13:20:13.316261946 -0800
 @@ -15,6 +15,12 @@
  
  #include "virtio/virtio-gpu/wddm_hw.h"   /* VIOGPU resource / shared-allocation ABI */
@@ -1556,7 +1628,14 @@ diff -ruN '--exclude=subprojects' '--exclude=__pycache__' a/src/virtio/neptune/t
      /* A resource is a display primary only when the runtime supplies
       * pPrimaryDesc (d3d10umddi.h: "If pPrimaryDesc absent, blt/copy style
       * is implied when used with Present").  BIND_PRESENT alone marks any
-@@ -244,10 +267,31 @@
+@@ -238,16 +261,42 @@
+      * present time (tritonResourceSyncPresentCompanion). */
+     const BOOL is2D = !r->IsPresentable &&
+                       pArgs->ResourceDimension == D3D10DDIRESOURCE_TEXTURE2D;
+-    const BOOL presentOnly = is2D &&
+-        (pArgs->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) == 0 &&
++    const BOOL presentBuffer = is2D &&
+         (pArgs->BindFlags & D3D10_DDI_BIND_PRESENT) != 0;
      const BOOL exportableShape = pArgs->MipLevels <= 1 &&
                                   pArgs->ArraySize <= 1 &&
                                   pArgs->SampleDesc.Count <= 1;
@@ -1571,15 +1650,21 @@ diff -ruN '--exclude=subprojects' '--exclude=__pycache__' a/src/virtio/neptune/t
 +     * LinearBackbuffer): then the present-only back buffer itself is the
 +     * shared LINEAR texture and the companion (plus its per-present GPU copy
 +     * in tritonResourceSyncPresentCompanion) is removed.  Multisampled or
-+     * multi-mip/slice back buffers keep the companion (host export shape). */
-+    BOOL isShared = is2D &&
-+                    (pArgs->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) != 0;
-+    const BOOL linearBackbuffer = presentOnly && exportableShape &&
-+                                  vgpuHostCanRenderLinear(pD);
-+    const BOOL needCompanion = presentOnly && !linearBackbuffer;
-+    if (linearBackbuffer)
-+       isShared = TRUE;
++     * multi-mip/slice back buffers keep the companion (host export shape).
++     * The rule keys on BIND_PRESENT alone, not on MISC_SHARED: DXGI sets
++     * MISC_SHARED on FLIP_DISCARD back buffers, and rendering into their
++     * LINEAR storage with an optimal depth-stencil attachment faults the
++     * NVIDIA host channel (Xid 69, class ce97, offset 0x274). */
++    const BOOL canRenderLinear = vgpuHostCanRenderLinear(pD);
++    const BOOL linearBackbuffer = presentBuffer && exportableShape &&
++                                  canRenderLinear;
++    const BOOL needCompanion = presentBuffer && !linearBackbuffer;
++    BOOL isShared = linearBackbuffer ||
++                    (is2D && !presentBuffer &&
++                     (pArgs->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) != 0);
 +#else
++    const BOOL presentOnly = presentBuffer &&
++        (pArgs->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) == 0;
      BOOL isShared = is2D &&
                      ((pArgs->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) != 0 ||
                       (presentOnly && exportableShape));
@@ -1588,7 +1673,7 @@ diff -ruN '--exclude=subprojects' '--exclude=__pycache__' a/src/virtio/neptune/t
  
  
      /* Top-level dimensions come from the mip-0 entry of pMipInfoList. */
-@@ -325,7 +369,33 @@
+@@ -325,7 +374,33 @@
              ID3D11Resource_Release(r->pResource);
              r->pResource = NULL;
              tritonSetCreateError(pD, E_FAIL);
@@ -1622,7 +1707,7 @@ diff -ruN '--exclude=subprojects' '--exclude=__pycache__' a/src/virtio/neptune/t
          return;
      }
  
-@@ -343,8 +413,11 @@
+@@ -343,8 +418,11 @@
          /* A back buffer that reaches here only for BIND_PRESENT never asked
           * for MISC_SHARED, so its host storage would not be exportable and
           * the export below would fail; force it on as the primary path
@@ -1636,7 +1721,36 @@ diff -ruN '--exclude=subprojects' '--exclude=__pycache__' a/src/virtio/neptune/t
      }
  
      BOOL initOom;
-@@ -502,6 +575,94 @@
+@@ -466,11 +544,24 @@
+         cd.Format           = r->Format;
+         cd.SampleDesc.Count = 1;
+         cd.Usage            = D3D11_USAGE_DEFAULT;
+-        cd.BindFlags        = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+-        cd.MiscFlags        = D3D11_RESOURCE_MISC_SHARED;
++        /* Single-sample A8/R8 companions are only filled by a GPU copy and
++         * sampled by DWM, never rendered into.  On NVIDIA a LINEAR modifier
++         * image rejects COLOR_ATTACHMENT for these formats; requesting it
++         * would make the shared blob registration fail and drop the present. */
++        const BOOL vgpuSrvOnly = r->SampleDesc.Count <= 1 &&
++                                 (r->Format == DXGI_FORMAT_A8_UNORM ||
++                                  r->Format == DXGI_FORMAT_R8_UNORM);
++        cd.BindFlags = vgpuSrvOnly
++            ? D3D11_BIND_SHADER_RESOURCE
++            : (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE);
++        cd.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+         ID3D11Texture2D *comp = NULL;
+-        if (SUCCEEDED(ID3D11Device1_CreateTexture2D(pD->pDev1, &cd, NULL, &comp)) &&
+-            comp) {
++        HRESULT chr = ID3D11Device1_CreateTexture2D(pD->pDev1, &cd, NULL, &comp);
++        if ((FAILED(chr) || !comp) && (cd.BindFlags & D3D11_BIND_RENDER_TARGET)) {
++            cd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
++            chr = ID3D11Device1_CreateTexture2D(pD->pDev1, &cd, NULL, &comp);
++        }
++        if (SUCCEEDED(chr) && comp) {
+             r->pPresentCompanion = (ID3D11Resource *)comp;
+             if (!tritonRegisterSharedBlob(pD, r, r->pPresentCompanion,
+                                           D3D11_USAGE_DEFAULT, cd.BindFlags, 0,
+@@ -502,6 +593,94 @@
                                                     NULL);
  }
  
@@ -1731,7 +1845,7 @@ diff -ruN '--exclude=subprojects' '--exclude=__pycache__' a/src/virtio/neptune/t
  void APIENTRY
  tritonDestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource)
  {
-@@ -509,6 +670,8 @@
+@@ -509,6 +688,8 @@
      if (!r) return;
      PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
  
@@ -1740,7 +1854,7 @@ diff -ruN '--exclude=subprojects' '--exclude=__pycache__' a/src/virtio/neptune/t
      /* Consumer: drop the transport-context attach rig before the host
       * texture; the imported texture keeps the dmabuf alive on its own. */
      if ((r->hImportAlloc || r->hImportResKmt) && pD && pD->pDev1) {
-@@ -522,6 +685,9 @@
+@@ -522,6 +703,9 @@
          ID3D11Resource_Release(r->pResource);
          r->pResource = NULL;
      }
@@ -1750,7 +1864,7 @@ diff -ruN '--exclude=subprojects' '--exclude=__pycache__' a/src/virtio/neptune/t
      if (r->pPresentCompanion) {
          ID3D11Resource_Release(r->pPresentCompanion);
          r->pPresentCompanion = NULL;
-@@ -544,9 +710,14 @@
+@@ -544,9 +728,14 @@
              da.HandleList     = &r->hKMAllocation;
          }
          HRESULT hr = pD->KTCallbacks.pfnDeallocateCb(pD->hRTDevice.handle, &da);
@@ -2940,7 +3054,7 @@ diff -ruN '--exclude=subprojects' '--exclude=__pycache__' a/src/virtio/vulkan/vn
  
 diff -ruN '--exclude=subprojects' '--exclude=__pycache__' a/src/virtio/vulkan/vn_queue.c b/src/virtio/vulkan/vn_queue.c
 --- a/src/virtio/vulkan/vn_queue.c	2026-11-16 18:50:37.000000000 -0800
-+++ b/src/virtio/vulkan/vn_queue.c	2027-01-01 01:12:55.796085053 -0800
++++ b/src/virtio/vulkan/vn_queue.c	2027-01-01 13:20:13.321196504 -0800
 @@ -1009,6 +1009,50 @@
     return VK_SUCCESS;
  }

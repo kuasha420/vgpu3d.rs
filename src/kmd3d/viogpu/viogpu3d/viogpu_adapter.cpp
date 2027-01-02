@@ -451,6 +451,8 @@ VioGpuAdapter::VioGpuAdapter(_In_ DEVICE_OBJECT *pPhysicalDeviceObject)
     KeInitializeSpinLock(&m_MFenceMapLock);
     m_Id = g_InstanceId++;
     m_PendingWorks = 0;
+    m_HostMemoryKind = VgpuHostMemoryUma;
+    m_HostDedicatedBytes = 0;
     // Pool memory is NOT zeroed, and the vsync fence echo reports these
     // as completed ids from the first tick.
     m_LastCompletedFenceId = 0;
@@ -701,6 +703,21 @@ NTSTATUS VioGpuAdapter::StartDevice(_In_ DXGK_START_INFO *pDxgkStartInfo,
     {
         DbgPrint(TRACE_LEVEL_ERROR, ("VioGpu3D cannot start because context init is not enabled\n"));
         return STATUS_UNSUCCESSFUL;
+    }
+
+    // Host GPU memory shape: read the VMM-provided descriptor after HWInit()
+    // (shmem is populated there) and before adapter segment queries.  An
+    // absent or malformed descriptor is the safe UMA fallback.
+    VIOGPU_HOST_MEMORY_INFO hostMem = {VgpuHostMemoryUma, 0, false};
+    if (VioGpuReadHostMemoryDescriptor(&hostMem) && hostMem.valid)
+    {
+        m_HostMemoryKind = hostMem.kind;
+        m_HostDedicatedBytes = hostMem.dedicatedBytes;
+    }
+    else
+    {
+        m_HostMemoryKind = VgpuHostMemoryUma;
+        m_HostDedicatedBytes = 0;
     }
 
     Status = SetRegisterInfo(GetInstanceId(), 0);
@@ -1014,8 +1031,9 @@ template <typename DESC> static void FillApertureSegment(DESC *pDesc)
     pDesc->Flags.DirectFlip = TRUE;
 }
 
-// The host GPU's local memory (see m_VideoMemoryBytes): a memory segment no
+// Host-provided discrete VRAM (see m_HostDedicatedBytes): a memory segment no
 // allocation lists in its segment sets, so VidMm never places anything there.
+// UMA hosts never publish this segment.
 template <typename DESC> static void FillVramSegment(DESC *pDesc, ULONGLONG size)
 {
     pDesc->BaseAddress.QuadPart = VioGpuAdapter::VRAM_SEGMENT_BASE;
@@ -1027,13 +1045,16 @@ template <typename DESC> static void FillVramSegment(DESC *pDesc, ULONGLONG size
 
 // Dedicated video memory is the sum of all memory segments, and the host-visible
 // shmem window already counts, so the extra segment carries the remainder.
+// UMA hosts publish no extra segment.
 ULONGLONG VioGpuAdapter::VramSegmentSize() const
 {
+    if (IsUmaHost())
+        return 0;
     ULONGLONG shmem = m_VioDev.shmem.available ? m_VioDev.shmem.length : 0;
-    return m_VideoMemoryBytes > shmem ? m_VideoMemoryBytes - shmem : 0;
+    return m_HostDedicatedBytes > shmem ? m_HostDedicatedBytes - shmem : 0;
 }
 
-template <typename DESC> void VioGpuAdapter::FillShmemSegment(DESC *pDesc)
+template <typename DESC> void VioGpuAdapter::FillShmemSegment(DESC *pDesc, bool populatedFromSystemMemory)
 {
     pDesc->BaseAddress.QuadPart = VioGpuAdapter::SHMEM_GPU_BASE_VA;
     pDesc->Size = m_VioDev.shmem.length;
@@ -1044,6 +1065,7 @@ template <typename DESC> void VioGpuAdapter::FillShmemSegment(DESC *pDesc)
     pDesc->Flags.CacheCoherent = TRUE;
     pDesc->Flags.CpuVisible = TRUE;
     pDesc->Flags.DirectFlip = TRUE;
+    pDesc->Flags.PopulatedFromSystemMemory = populatedFromSystemMemory;
 }
 
 NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQueryAdapterInfo)
@@ -1216,7 +1238,7 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
                     FillApertureSegment(&pSegmentInfo->pSegmentDescriptor[0]);
                     if (m_VioDev.shmem.available)
                     {
-                        FillShmemSegment(&pSegmentInfo->pSegmentDescriptor[1]);
+                        FillShmemSegment(&pSegmentInfo->pSegmentDescriptor[1], IsUmaHost());
                     }
                     if (VramSegmentSize())
                     {
@@ -1276,7 +1298,7 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
                 FillApertureSegment((DXGK_SEGMENTDESCRIPTOR4 *)pSegmentInfo->pSegmentDescriptor);
                 if (m_VioDev.shmem.available)
                 {
-                    FillShmemSegment((DXGK_SEGMENTDESCRIPTOR4 *)(pSegmentInfo->pSegmentDescriptor + stride));
+                    FillShmemSegment((DXGK_SEGMENTDESCRIPTOR4 *)(pSegmentInfo->pSegmentDescriptor + stride), IsUmaHost());
                 }
                 if (VramSegmentSize())
                 {
@@ -3078,14 +3100,15 @@ NTSTATUS VioGpuAdapter::SetRegisterInfo(_In_ ULONG Id, _In_ DWORD MemSize)
         // MemorySize is a DWORD (WMI AdapterRAM, saturates at 4 GiB);
         // qwMemorySize carries the full value for dxdiag / Task Manager.
         UNREFERENCED_PARAMETER(MemSize);
-        DWORD MemorySize = (DWORD)min(m_VideoMemoryBytes, (ULONGLONG)MAXULONG);
+        ULONGLONG reportedMemory = ReportedVideoMemoryBytes();
+        DWORD MemorySize = (DWORD)min(reportedMemory, (ULONGLONG)MAXULONG);
         Status = WriteRegistryDWORD(DevInstRegKeyHandle, L"HardwareInformation.MemorySize", &MemorySize);
         if (!NT_SUCCESS(Status))
         {
             DbgPrint(TRACE_LEVEL_ERROR, ("WriteRegistryDWORD failed for MemorySize with Status: 0x%X", Status));
             break;
         }
-        WriteRegistryQWORD(DevInstRegKeyHandle, L"HardwareInformation.qwMemorySize", m_VideoMemoryBytes);
+        WriteRegistryQWORD(DevInstRegKeyHandle, L"HardwareInformation.qwMemorySize", reportedMemory);
 
         DWORD DeviceId = Id;
         Status = WriteRegistryDWORD(DevInstRegKeyHandle, L"VioGpuAdapterID", &DeviceId);
@@ -3116,14 +3139,9 @@ NTSTATUS VioGpuAdapter::GetRegisterInfo(void)
         return Status;
     }
 
+    // Host VRAM is no longer read from a stored registry value; it comes from
+    // the VMM-provided host descriptor in StartDevice().
     DWORD value = 0;
-    if (NT_SUCCESS(ReadRegistryDWORD(DevInstRegKeyHandle, L"VideoMemoryMB", &value)) && value != 0)
-    {
-        // Cap at 1 TiB; anything larger is a bad registry value.
-        m_VideoMemoryBytes = (ULONGLONG)min(value, 1024u * 1024u) << 20;
-    }
-
-    value = 0;
     Status = ReadRegistryDWORD(DevInstRegKeyHandle, L"HWCursor", &value);
     if (NT_SUCCESS(Status))
     {

@@ -8,7 +8,7 @@ Signature="$Windows NT$"
 Class=Display
 ClassGUID={4d36e968-e325-11ce-bfc1-08002be10318}
 Provider=%VGPU%
-DriverVer=01/01/2027,1.0.26361.9133
+DriverVer=01/01/2027,1.0.26361.9135
 CatalogFile=vgpu3d.cat
 PnpLockdown=1
 

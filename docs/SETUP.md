@@ -400,10 +400,11 @@ webdeploy folder; they're no longer needed.
   including Explorer and DWM, once. Save your work before updating.
 - **The desktop goes through a CPU framebuffer copy** (section 4.5), and so do old-style (blt-model)
   D3D windows. Large resolutions cost CPU.
-- **Video memory** is reported as the host GPU's device-local memory (e.g. 24 GB on an RTX 4090). The installer
-  reads it through Vulkan (`tools\vgpuvram.exe`), stores it as `VideoMemoryMB` in the adapter's driver key and
-  restarts the adapter; the driver then reports it as dedicated video memory (DXGI, dxdiag, Task Manager). After
-  moving the VM to another host GPU, re-run `install.ps1 -VramOnly` from the package directory, elevated.
+- **Video memory** is determined at VM start from the host VMM descriptor
+  (`opt/vgpu3d/hostmem`, see `docs/HOST-MEMORY-DESCRIPTOR.md`). UMA hosts report the guest
+  shmem/system memory only; discrete NVIDIA/AMD hosts report the real host VRAM. There is no
+  `VideoMemoryMB` registry value and no `install.ps1 -VramOnly` step; changing the host CPU or
+  GPU is picked up on the next VM start by the libvirt qemu hook.
 
 ---
 
@@ -424,7 +425,7 @@ webdeploy folder; they're no longer needed.
 | QEMU log: `vrend_renderer_transfer_iov … Illegal resource` | a resource without guest backing (old driver builds); update the driver |
 | High CPU load, GPU mostly idle (host `nvtop`) | expected with this design: D3D/GL → Vulkan translation in the guest, Venus decode on one host thread per app, and the CPU display copy. Give the VM more cores; lower resolution helps most |
 | Explorer/Start menu crash once | happened during an update from a release before 1.0.26313.15979 (8); Windows restarts it |
-| Apps or 3DMark warn about too little VRAM; dxdiag shows ~4 GB dedicated | `VideoMemoryMB` not set (installer ran without a working adapter): run `install.ps1 -VramOnly` elevated in the desktop session |
+| Apps or 3DMark warn about too little VRAM; dxdiag shows too little dedicated | check the host descriptor: install/restart the libvirt qemu hook (`tools/host/install-libvirt-qemu-hook.sh`) and VM `-fw_cfg` arg; missing descriptor falls back to UMA |
 | Specific app renders black/white | check `C:\Users\<you>\<App>\log` and the host log. GL apps: see dual-source blending (8) |
 
 **Logs:**

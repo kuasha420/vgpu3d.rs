@@ -1,6 +1,6 @@
 diff -ruN '--exclude=subprojects' '--exclude=__pycache__' a/src/virtio/neptune/triton/triton.h b/src/virtio/neptune/triton/triton.h
---- a/src/virtio/neptune/triton/triton.h	2026-12-31 19:17:44.006106506 -0800
-+++ b/src/virtio/neptune/triton/triton.h	2026-12-31 19:17:44.006808572 -0800
+--- a/src/virtio/neptune/triton/triton.h	2027-01-01 13:20:13.320256272 -0800
++++ b/src/virtio/neptune/triton/triton.h	2027-01-01 13:20:13.320698040 -0800
 @@ -349,6 +349,11 @@
      /* TRUE when the resource is shared (creator) or opened (consumer). */
      BOOL                   IsShared;
@@ -14,8 +14,8 @@ diff -ruN '--exclude=subprojects' '--exclude=__pycache__' a/src/virtio/neptune/t
       * TYPE_IMPORT allocation that keeps the blob attached to this
       * process's transport context (0 when not a consumer). */
 diff -ruN '--exclude=subprojects' '--exclude=__pycache__' a/src/virtio/neptune/triton/tritonResource.c b/src/virtio/neptune/triton/tritonResource.c
---- a/src/virtio/neptune/triton/tritonResource.c	2026-12-31 19:17:44.006285181 -0800
-+++ b/src/virtio/neptune/triton/tritonResource.c	2027-01-01 01:11:44.172630071 -0800
+--- a/src/virtio/neptune/triton/tritonResource.c	2027-01-01 13:20:13.317232305 -0800
++++ b/src/virtio/neptune/triton/tritonResource.c	2027-01-01 13:20:13.317807563 -0800
 @@ -117,6 +117,74 @@
      return p;
  }
@@ -110,47 +110,7 @@ diff -ruN '--exclude=subprojects' '--exclude=__pycache__' a/src/virtio/neptune/t
      r->hImportAlloc     = 0;
      r->hImportResKmt    = 0;
  
-@@ -261,8 +334,7 @@
-      * present time (tritonResourceSyncPresentCompanion). */
-     const BOOL is2D = !r->IsPresentable &&
-                       pArgs->ResourceDimension == D3D10DDIRESOURCE_TEXTURE2D;
--    const BOOL presentOnly = is2D &&
--        (pArgs->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) == 0 &&
-+    const BOOL presentBuffer = is2D &&
-         (pArgs->BindFlags & D3D10_DDI_BIND_PRESENT) != 0;
-     const BOOL exportableShape = pArgs->MipLevels <= 1 &&
-                                  pArgs->ArraySize <= 1 &&
-@@ -278,15 +350,21 @@
-      * LinearBackbuffer): then the present-only back buffer itself is the
-      * shared LINEAR texture and the companion (plus its per-present GPU copy
-      * in tritonResourceSyncPresentCompanion) is removed.  Multisampled or
--     * multi-mip/slice back buffers keep the companion (host export shape). */
--    BOOL isShared = is2D &&
--                    (pArgs->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) != 0;
--    const BOOL linearBackbuffer = presentOnly && exportableShape &&
--                                  vgpuHostCanRenderLinear(pD);
--    const BOOL needCompanion = presentOnly && !linearBackbuffer;
--    if (linearBackbuffer)
--       isShared = TRUE;
-+     * multi-mip/slice back buffers keep the companion (host export shape).
-+     * The rule keys on BIND_PRESENT alone, not on MISC_SHARED: DXGI sets
-+     * MISC_SHARED on FLIP_DISCARD back buffers, and rendering into their
-+     * LINEAR storage with an optimal depth-stencil attachment faults the
-+     * NVIDIA host channel (Xid 69, class ce97, offset 0x274). */
-+    const BOOL canRenderLinear = vgpuHostCanRenderLinear(pD);
-+    const BOOL linearBackbuffer = presentBuffer && exportableShape &&
-+                                  canRenderLinear;
-+    const BOOL needCompanion = presentBuffer && !linearBackbuffer;
-+    BOOL isShared = linearBackbuffer ||
-+                    (is2D && !presentBuffer &&
-+                     (pArgs->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) != 0);
- #else
-+    const BOOL presentOnly = presentBuffer &&
-+        (pArgs->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) == 0;
-     BOOL isShared = is2D &&
-                     ((pArgs->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) != 0 ||
-                      (presentOnly && exportableShape));
-@@ -372,13 +450,14 @@
+@@ -377,13 +450,14 @@
              return;
          }
  #ifdef VGPU_DXVK_INPROC
@@ -172,7 +132,7 @@ diff -ruN '--exclude=subprojects' '--exclude=__pycache__' a/src/virtio/neptune/t
              D3D11_USAGE pu;
              UINT pcpu, pbind, pmisc;
              tritonTranslateUsage(pArgs, &pu, &pcpu, &pbind, &pmisc);
-@@ -403,6 +482,15 @@
+@@ -408,6 +482,15 @@
      UINT cpuAccess, bind, misc;
      tritonTranslateUsage(pArgs, &usage, &cpuAccess, &bind, &misc);
  
@@ -188,7 +148,7 @@ diff -ruN '--exclude=subprojects' '--exclude=__pycache__' a/src/virtio/neptune/t
      /* Cross-process sharing is carried by the virtio res_id bound to the KM
       * allocation, not by Win32 shared handles: keep MISC_SHARED so the host
       * backs the texture with exportable memory, and guarantee consumers (DWM
-@@ -530,6 +618,11 @@
+@@ -535,6 +618,11 @@
          if (!tritonRegisterSharedBlob(pD, r, r->pResource, (UINT)usage, bind,
                                        cpuAccess, misc, r->Format, FALSE))
              TR_LOG("shared: registration failed; texture stays process-local");

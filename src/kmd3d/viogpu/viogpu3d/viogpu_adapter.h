@@ -34,6 +34,7 @@
 #include "viogpu_queue.h"
 #include "viogpu_command.h"
 #include "viogpu_vidpn.h"
+#include "viogpu_hostmem.h"
 
 // GpuMmu page-table geometry: the x86-64 shape -- 48-bit VA split into a
 // 12-bit page offset and 4 levels of 9 index bits, each level a 4KB table of
@@ -104,13 +105,22 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
     }
 
     static const ULONGLONG SHMEM_GPU_BASE_VA = 0x700000000;
-    // The host GPU's local memory, reported as an extra memory segment
-    // (registry VideoMemoryMB, written by install.ps1 from the Venus device-
-    // local heap).  Nothing allocates from it; with the host-visible shmem
-    // window it makes dxgkrnl report the real dedicated video memory (DXGI,
-    // dxdiag, budgets) instead of just that window.  0 = not reported.
+    // Host memory shape, supplied at VM start by the host descriptor
+    // (virtio-gpu/fw_cfg opt/vgpu3d/hostmem).  UMA hosts publish no extra
+    // VRAM segment; discrete hosts publish the real host GPU VRAM as a
+    // non-aperture segment.  Missing/invalid descriptors fall back to UMA.
     static const ULONGLONG VRAM_SEGMENT_BASE = 0x1000000000;
-    ULONGLONG m_VideoMemoryBytes = 0;
+    VGPU_HOST_MEMORY_KIND m_HostMemoryKind = VgpuHostMemoryUma;
+    ULONGLONG m_HostDedicatedBytes = 0;
+    bool IsUmaHost() const { return m_HostMemoryKind == VgpuHostMemoryUma; }
+    ULONGLONG ReportedVideoMemoryBytes() const
+    {
+        if (IsUmaHost())
+        {
+            return m_VioDev.shmem.available ? m_VioDev.shmem.length : 0;
+        }
+        return m_HostDedicatedBytes;
+    }
     ULONGLONG VramSegmentSize() const;
   private:
     DEVICE_OBJECT *m_pPhysicalDevice;
@@ -266,7 +276,7 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
     BOOLEAN InterruptRoutine(_In_ ULONG MessageNumber);
     VOID DpcRoutine(VOID);
     NTSTATUS QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQueryAdapterInfo);
-    template <typename DESC> void FillShmemSegment(DESC *pDesc);
+    template <typename DESC> void FillShmemSegment(DESC *pDesc, bool populatedFromSystemMemory);
     NTSTATUS Escape(_In_ CONST DXGKARG_ESCAPE *pEscape);
     NTSTATUS QueryInterface(_In_ CONST PQUERY_INTERFACE QueryInterface);
     NTSTATUS StopDeviceAndReleasePostDisplayOwnership(_In_ D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId,

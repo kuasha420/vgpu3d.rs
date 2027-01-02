@@ -10,7 +10,7 @@ No GPU passthrough, no second card, no vGPU licence. The host keeps its desktop.
 ![Guest: Windows 11 x64](https://img.shields.io/badge/guest-Windows%2011%20x64-0078D6?logo=windows11&logoColor=white)
 ![Host: QEMU/KVM](https://img.shields.io/badge/host-QEMU%2FKVM-FF6600?logo=qemu&logoColor=white)
 ![UMD: Rust](https://img.shields.io/badge/UMD-Rust-dea584?logo=rust&logoColor=white)
-![Release](https://img.shields.io/badge/release-1.0.26361.9133-brightgreen)
+![Release](https://img.shields.io/badge/release-1.0.26361.9135-brightgreen)
 [![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)
 
 </div>
@@ -60,7 +60,7 @@ trials under host load are noted.
 
 The upstream-baseline comparison below was measured on the AMD iGPU platform.
 
-| Benchmark | API | Upstream `9004` | Current (`1.0.26361.9133` class) | Gain |
+| Benchmark | API | Upstream `9004` | Current (`1.0.26361.9135` class) | Gain |
 |---|---|---:|---:|---:|
 | `win32_dwm_flush` (DWM composition) | Win32 | 32.2 FPS | **125.9 FPS** (125–126) | 3.9× |
 | `d3d11_3d_flip_720p` (flip present) | D3D11 | 29.7 FPS | **~1,400 FPS** (quiet rerun 1,450.7 / 1,423.0) | ~47× |
@@ -108,6 +108,7 @@ GPU but idle; under active decode, G1 fell to 102/78/69 FPS.
 | Phase C — dirty-rect union (`FbDirtyUnion`) + 3-slot buffer-age partial blits (`BltDirtyRects`) | 9129 | A/B + DDI trace; `vkcube`; P1 / P2 | **no end-to-end gain on Win11/DXVK**: `tritonDxgiPresent1` receives `DirtyRects=0`/`pDirtyRects=NULL` for every app `Present1` (DXGI runtime strips app dirty rects before the UMD); code kept, knobs default OFF, full-frame fallback; dwm 125.95/126.02, flip 1272.95/1497.63, fence 21/24 µs, `vkcube` 884.4 / 860.0, torn 0 / corrupt 0 |
 | Phase D — `target-cpu=x86-64-v2`, texture-desc cache, stats/QPC gating; 2-thread copy skipped | 9130 | stock-x86-64 vs v2 A/B; P1 / P2; `vkcube` | flip **1415.88/1405.88 → 1484.85/1464.89 FPS (+4.9 % / +4.2 %, directional)**, fence p50 21.84/25.82 µs, dwm 124.98/125.97, `vkcube` 571.9 / 835.7 (host load differed), torn 0 / corrupt 0; desc cache ~19.5 ns/frame, stats-off ~70–90 ns/frame; 2-thread copy skipped (1440p 852.0 → 851.2 µs, 4K 2344 → 2269 µs, single-thread already bandwidth-bound) |
 | Taskbar glyph-corruption fixes: 9131 NVIDIA depth-stencil/linear-companion + Venus device-lost propagation; 9132 conservative blt pipeline gate; 9133 present fence for A8/R8 glyph-atlas presents | 9131–9133 | NVIDIA `win11-nv` probe matrix + GpuTest; R4 fresh/reused 60 s rollover; P1 / P2 | NVIDIA Xid 69 zero, probe modes 5/13/21/37 pass, G1 158/180/131 FPS; R4 10/10 clean (61/61 frames, dated XOR 0), P1 dwm 125.88/125.64, flip 1269/1391 FPS, fence 22.2/24.1 µs, zero crashes/TDR, P2 torn 0/339, corrupt 0; UMD 9133 md5 `97056bd3…` |
+| Dynamic host-derived VRAM reporting: fw_cfg descriptor `opt/vgpu3d/hostmem`, libvirt qemu hook, no stored `VideoMemoryMB`, Rust `vramalloc` guest test | 9135 | AMD iGPU UMA readback + gates; forced-discrete descriptor | AMD: DXGI dedicated 0 / dedicated_system 4096 MiB, `qwMemorySize` 4,294,967,296, stale `VideoMemoryMB=84955` ignored, `vramalloc 2048` pass; R1/R2/P1/P2/G1 pass, R3 functional 8/8 zero crashes/TDR; forced discrete descriptor 97,887 MiB reads back 97,887 MiB / 102,641,958,912 B; live NVIDIA pending |
 
 Dirty-rect partial blits are infrastructure only on this stack: on Win11 with DXVK and the
 system `dxgi.dll`, app-supplied present dirty rects never reach the UMD, so the dirty path
@@ -194,7 +195,7 @@ What was done to make 3D acceleration work with RDP:
 |---|---|
 | `rust/vgpu3d-umd` | The UMD (`vgpu_d3d11.dll`) — present paths (`fb`, `blt`), staging ring, SIMD copy/swizzle, KMT bridge, device factories, tear check, scanout, stats |
 | `rust/vgpu3d-abi` | Generated ABI from `src/kmd3d-inf` headers (`wddm_hw`, `triton`) with layout drift test |
-| `rust/vgpu3d-tools` | 24 command-line bin tools (ported test/bench apps + `dcompshim` `dcomp.dll` proxy) |
+| `rust/vgpu3d-tools` | 25 command-line bin tools (ported test/bench apps + `dcompshim` `dcomp.dll` proxy + `vramalloc` guest VRAM test) |
 | `rust/vgpu3d-bench`, `vgpu3d-tear`, `vgpu3d-vk` | Benchmark, tearing and Vulkan helpers |
 | `rust/vgpu3d-xtask` | Workspace automation (ABI regeneration, parity tools) |
 | `src/kmd3d`, `src/kmd` | Kernel driver (C++, unchanged WDDM DDIs) |
@@ -210,7 +211,7 @@ Quality gates enforced on every build:
   `unwrap_used`, `expect_used`, `indexing_slicing` gates; raw-pointer helpers are
   `unsafe fn` with documented preconditions.
 - Unsafe budget tracked per file (`rust/unsafe-budget.txt`, `docs/RUST-UNSAFE-AUDIT.md`):
-  445 blocks / 377 unsafe functions / 3 unsafe impls across 54 files (generated ABI
+  446 blocks / 378 unsafe functions / 3 unsafe impls across 55 files (generated ABI
   reported separately).
 - Host tests: abi 3, umd 68, xtask 6; clippy clean for `x86_64-pc-windows-gnu`.
 - **64-bit Rust UMD**: `vgpu_d3d11_32.dll` stays on the legacy C backend for WOW64
@@ -237,12 +238,16 @@ re-enum / 0 reopen, R3 24/24 and 72/72, 0 App 1000/1001, 0 TDR, 0 new dumps;
 dwm 124.98 / 125.97 FPS, flip 1484.85 / 1464.89 FPS, fence p50 21.84 / 25.82 µs;
 `vkcube` 571.9 / 835.7 FPS (host load varied). Rollback package on the guest: `pkg_9129`.
 
-Current build **`1.0.26361.9133`** — targeted qualification: R4 10/10 clean (9 fresh-boot
-60 s rollover runs + 1 reused-session run, 61/61 frames each), P1 PASS (dwm 125.88 / 125.64
-FPS, flip 1269.17 / 1391.01 FPS, fence p50 21.0 / 23.0 µs, zero crashes/TDR), P2 PASS
-(supported torn 0/339, corrupt 0, flip/GL 4/4), R1/R2 state and event checks verified
-manually (9133 UMD md5 `97056bd3…`, signed KMD, zero TDR/App1000). Full R3/R5/R6/G1 bundle
-was not rerun on 9133.
+Current build **`1.0.26361.9135`** — AMD iGPU qualification for dynamic host VRAM reporting:
+UMA readback (DXGI dedicated 0 MiB, dedicated_system 4096 MiB, `qwMemorySize` 4,294,967,296 B,
+stale `VideoMemoryMB=84955` ignored), `vramalloc 2048` pass, R1/R2/P1/P2/G1 pass, R3
+functional 8/8 (24/24 Explorer, zero App 1000/1001, zero TDR, zero DWM restarts; only the
+legacy build-number check 9090 false), P1 dwm 125.11/125.06 FPS, flip 1358.79/1408.04 FPS,
+fence p50 26/27 µs, zero crashes/TDR, P2 supported torn 0, corrupt 0. R4 glyph masks clean;
+its taskbar label absence is guest taskbar config (`TaskbarGlomLevel` + pinned File Explorer),
+not a driver defect. The 9135 discrete path was validated on the AMD guest with a forced
+descriptor (97,887 MiB / 102,641,958,912 B); live NVIDIA 9135 qualification is pending.
+The 9134 dual-platform numbers above remain the NVIDIA comparison build.
 Qualification records: [docs/RUST-PARITY-REPORT.md](docs/RUST-PARITY-REPORT.md),
 [docs/RUST-REVIEW-RESOLUTION-2.md](docs/RUST-REVIEW-RESOLUTION-2.md),
 [docs/RUST-PLAN.md](docs/RUST-PLAN.md).
