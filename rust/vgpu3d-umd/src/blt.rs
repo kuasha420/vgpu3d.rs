@@ -1754,6 +1754,28 @@ mod tests {
     }
 
     #[test]
+    fn issue_pr1_subrect_span_bpp_nonzero_offsets() {
+        // 8-bpp R16G16B16A16_FLOAT source, full 4-bpp BGRA8 destination.
+        // Region x=2..5, y=1..3 inside 10x6; dst stride 40, src pitch 96.
+        let region = crate::fb::PresentRegion {
+            x0: 2,
+            y0: 1,
+            x1: 5,
+            y1: 3,
+        };
+        let (dst_off, dst_end, src_off, src_end) =
+            subrect_span_bpp(40, 96, 10, 6, 8, region).unwrap();
+        assert_eq!(dst_off, 1 * 40 + 2 * 4);
+        assert_eq!(dst_end, dst_off + 40 + 3 * 4);
+        assert_eq!(src_off, 1 * 96 + 2 * 8);
+        assert_eq!(src_end, src_off + 96 + 3 * 8);
+        // A pitch that cannot hold the requested 8-bpp sub-row is rejected.
+        assert!(subrect_span_bpp(40, 23, 10, 6, 8, region).is_none());
+        // A destination row stride narrower than the 4-bpp sub-row is rejected.
+        assert!(subrect_span_bpp(11, 96, 10, 6, 8, region).is_none());
+    }
+
+    #[test]
     fn msaa_resolve_format_converts_typeless_and_preserves_concrete() {
         assert_eq!(
             msaa_resolve_format(winapi::DXGI_FORMAT_R8G8B8A8_TYPELESS),

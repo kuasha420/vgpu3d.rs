@@ -172,6 +172,7 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
     PETHREAD m_pBltThread;
     volatile BOOLEAN m_bStopBltThread;
     volatile LONG m_DwmFrameBegun; // FrameId of the latest BEGIN
+    volatile LONG64 m_DwmBeginTime; // KeQueryInterruptTime of the latest BEGIN
     volatile LONG m_DwmFrameDone;  // FrameId of the latest END
     volatile LONG m_DwmEndSeq;     // number of ENDs
     volatile LONG64 m_DwmEndTime;  // KeQueryInterruptTime of the latest END

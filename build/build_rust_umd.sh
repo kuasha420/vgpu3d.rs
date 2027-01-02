@@ -21,7 +21,7 @@ for f in tritonDDI tritonResource tritonView tritonState tritonShader tritonDxbc
   esac
   $CC $CFLAGS $extra -c -o $C/$f.o $N/triton/$f.c
 done
-if [ ! -f "$R/out/umd3d-build/extra_guids.o" ]; then
+if [ ! -f "$R/out/umd3d-build/extra_guids.o" ] || [ "$R/build/extra_guids.c" -nt "$R/out/umd3d-build/extra_guids.o" ]; then
   mkdir -p "$R/out/umd3d-build"
   $CC -O2 -c -o "$R/out/umd3d-build/extra_guids.o" "$R/build/extra_guids.c"
 fi

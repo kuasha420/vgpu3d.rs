@@ -419,6 +419,12 @@ fn base_mode() -> PresenterMode {
     PresenterMode::from_runtime(crate::scanout::blob_scanout(), false)
 }
 
+/// Whether a present in `base` mode must tear down an async worker left
+/// running by an earlier RDP/Blt presenter mode in the same process.
+fn normal_flip_takeover_resets_async(base: PresenterMode, current: PresenterMode) -> bool {
+    base == PresenterMode::NormalFlip && current.is_async()
+}
+
 /// Stops the worker after it drained its queue and frees everything.
 fn fb_reset() {
     let thread = {
@@ -1248,6 +1254,9 @@ unsafe extern "system" fn fb_worker(_arg: *mut c_void) -> u32 {
 /// Called by the present path before it submits the frame's GPU work.
 #[no_mangle]
 pub unsafe extern "C" fn vgpuFbFrameBegin(p_d: *mut tr::TRITON_DEVICE) {
+    if crate::scanout::blob_scanout() {
+        return;
+    }
     let _g = lock_glock();
     let st = lock_state();
     let active = st.mode.is_async() && st.dev == p_d;
@@ -1281,11 +1290,15 @@ unsafe fn fb_present_locked(
     let (p_res, p_dev1, p_ctx1) = unsafe {
         ((*src).pResource, (*p_d).pDev1, (*p_d).pCtx1)
     };
-    if p_res.is_null()
-        || p_dev1.is_null()
-        || p_ctx1.is_null()
-        || base_mode() == PresenterMode::NormalFlip
-    {
+    if p_res.is_null() || p_dev1.is_null() || p_ctx1.is_null() {
+        return;
+    }
+    let mode = base_mode();
+    if mode == PresenterMode::NormalFlip {
+        let current = lock_state().mode;
+        if normal_flip_takeover_resets_async(mode, current) {
+            fb_reset();
+        }
         return;
     }
     // SAFETY: zero-initialises this POD C struct/stack buffer.
@@ -1694,5 +1707,25 @@ mod tests {
         assert!(desc_cache_find(other, res, &r).is_some());
         desc_cache_invalidate(other);
         assert!(desc_cache_find(other, res, &r).is_none());
+    }
+
+    #[test]
+    fn normal_flip_takeover_resets_only_an_async_worker() {
+        assert!(normal_flip_takeover_resets_async(
+            PresenterMode::NormalFlip,
+            PresenterMode::RdpBlt
+        ));
+        assert!(!normal_flip_takeover_resets_async(
+            PresenterMode::NormalFlip,
+            PresenterMode::NormalFlip
+        ));
+        assert!(!normal_flip_takeover_resets_async(
+            PresenterMode::NormalFlip,
+            PresenterMode::RdpGetFrameBuffer
+        ));
+        assert!(!normal_flip_takeover_resets_async(
+            PresenterMode::RdpBlt,
+            PresenterMode::RdpBlt
+        ));
     }
 }

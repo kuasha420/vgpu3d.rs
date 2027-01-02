@@ -26,6 +26,8 @@ pub extern "C" fn npt_shared_texture_host_format(dxgi_format: u32) -> u32 {
         winapi::DXGI_FORMAT_B8G8R8A8_UNORM_SRGB | winapi::DXGI_FORMAT_B8G8R8A8_TYPELESS => {
             winapi::DXGI_FORMAT_B8G8R8A8_UNORM
         }
+        winapi::DXGI_FORMAT_R10G10B10A2_TYPELESS => winapi::DXGI_FORMAT_R10G10B10A2_UNORM,
+        winapi::DXGI_FORMAT_R16G16B16A16_TYPELESS => winapi::DXGI_FORMAT_R16G16B16A16_FLOAT,
         _ => dxgi_format,
     }
 }
@@ -104,6 +106,18 @@ mod tests {
         assert_eq!(
             npt_shared_texture_virgl_format(winapi::DXGI_FORMAT_R16G16B16A16_FLOAT),
             npt_shared_texture_virgl_copy_format(winapi::DXGI_FORMAT_R16G16B16A16_FLOAT)
+        );
+    }
+
+    #[test]
+    fn issue_pr1_shared_host_format_maps_typeless_hdr() {
+        assert_eq!(
+            npt_shared_texture_host_format(winapi::DXGI_FORMAT_R10G10B10A2_TYPELESS),
+            winapi::DXGI_FORMAT_R10G10B10A2_UNORM
+        );
+        assert_eq!(
+            npt_shared_texture_host_format(winapi::DXGI_FORMAT_R16G16B16A16_TYPELESS),
+            winapi::DXGI_FORMAT_R16G16B16A16_FLOAT
         );
     }
 }

@@ -194,7 +194,7 @@ impl VgpuConfig {
     pub const fn resolve_scanout_blob(&self, remote_session: bool) -> bool {
         match self.scanout_override {
             Some(explicit) => explicit,
-            None => remote_session || self.scanout_blob,
+            None => remote_session,
         }
     }
 }
@@ -503,5 +503,18 @@ mod tests {
         let forced_blob = VgpuConfig::defaults().with_scanout_override(Some(true));
         assert!(forced_blob.resolve_scanout_blob(false));
         assert!(forced_blob.resolve_scanout_blob(true));
+    }
+
+    #[test]
+    fn scanout_rdp_to_console_transition() {
+        // DWM may load while already in a remote session; the initial
+        // scanout_blob latch must not prevent returning to the console fb path.
+        let mut auto_remote = VgpuConfig::defaults();
+        auto_remote.scanout_blob = true;
+        assert!(auto_remote.resolve_scanout_blob(true));
+        assert!(
+            !auto_remote.resolve_scanout_blob(false),
+            "RDP -> console must re-evaluate SM_REMOTESESSION when Scanout is unset"
+        );
     }
 }

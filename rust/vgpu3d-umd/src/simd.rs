@@ -1855,6 +1855,21 @@ mod tests {
     }
 
     #[test]
+    fn issue_pr1_simd_hdr_conversion_rejects_short_source_and_stride() {
+        // 32x1 BGRA8 (128 bytes) target; 32x1 RGBA16F needs 256 bytes.
+        let mut dst = vec![0u8; 32 * 4];
+        let src = vec![0u8; 32 * 8];
+        assert!(!rgba16f_to_bgra8_rows(&mut dst, 32 * 4, &src[..255], 32 * 32 / 4, 32, 1));
+        assert!(!rgba16f_to_bgra8_rows(&mut dst, 32 * 4, &src, 32 * 8 - 1, 32, 1));
+        assert!(rgba16f_to_bgra8_rows(&mut dst, 32 * 4, &src, 32 * 8, 32, 1));
+
+        let src10 = vec![0u8; 32 * 4];
+        assert!(!rgb10a2_to_bgra8_rows(&mut dst, 32 * 4, &src10[..127], 32 * 4, 32, 1));
+        assert!(!rgb10a2_to_bgra8_rows(&mut dst, 32 * 4 - 1, &src10, 32 * 4, 32, 1));
+        assert!(rgb10a2_to_bgra8_rows(&mut dst, 32 * 4, &src10, 32 * 4, 32, 1));
+    }
+
+    #[test]
     fn rgb10a2_to_bgra8_converts_primaries_alpha_and_bounds() {
         // R=1023, G=0, B=0, A=3 -> BGRA [0, 0, 255, 255]
         let red: u32 = 1023 | (3 << 30);

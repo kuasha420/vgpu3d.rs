@@ -438,6 +438,7 @@ VioGpuAdapter::VioGpuAdapter(_In_ DEVICE_OBJECT *pPhysicalDeviceObject)
     m_bStopBltThread = FALSE;
     m_DwmFrameBegun = 0;
     m_DwmFrameDone = 0;
+    m_DwmBeginTime = 0;
     m_DwmEndSeq = 0;
     m_DwmEndTime = 0;
     m_VsyncTime = 0;
@@ -4014,13 +4015,20 @@ BOOLEAN VioGpuAdapter::BltDefer(VioGpuAllocation *src, VioGpuAllocation *dst, co
 
 // DWM's composition may be reading redirection surfaces: a frame BEGUN and not yet ENDed, or a
 // vsync (DWM composes on it; its BEGIN mark only arrives at its present, after much of the
-// frame's GPU work was submitted) since the last END, for at most the compose window.
+// frame's GPU work was submitted) since the last END, for at most the compose window.  An
+// orphaned BEGUN (no matching END) expires after the 500 ms bracket timeout instead of
+// parking blt-present copies forever.
 BOOLEAN VioGpuAdapter::DwmComposing(ULONGLONG now)
 {
+    static const ULONGLONG VIOGPU_FB_BRACKET_STALE_100NS = 5000000ULL; // 500 ms
     const LONG begun = InterlockedCompareExchange(&m_DwmFrameBegun, 0, 0);
     if ((LONG)(begun - InterlockedCompareExchange(&m_DwmFrameDone, 0, 0)) > 0)
     {
-        return TRUE;
+        const ULONGLONG begin = (ULONGLONG)InterlockedCompareExchange64(&m_DwmBeginTime, 0, 0);
+        if (begin != 0 && !(now > begin && now - begin > VIOGPU_FB_BRACKET_STALE_100NS))
+        {
+            return TRUE;
+        }
     }
     const ULONGLONG vsync = (ULONGLONG)InterlockedCompareExchange64(&m_VsyncTime, 0, 0);
     const ULONGLONG end = (ULONGLONG)InterlockedCompareExchange64(&m_DwmEndTime, 0, 0);
@@ -4034,7 +4042,6 @@ BOOLEAN VioGpuAdapter::DwmComposing(ULONGLONG now)
     // the very first wakeup frame bypasses the 8 ms DWM compose deferral
     // window until the next FB_PRESENT stamps m_DwmEndTime.  m_FbPresentActive
     // remains used in viogpu_allocation.cpp to guard SetScanoutBlob/ResFlush.)
-    static const ULONGLONG VIOGPU_FB_BRACKET_STALE_100NS = 5000000ULL; // 500 ms
     if (end == 0 || (now > end && now - end > VIOGPU_FB_BRACKET_STALE_100NS))
     {
         return FALSE;
@@ -4046,6 +4053,7 @@ void VioGpuAdapter::FbFrameBegin(ULONG frameId)
 {
     if (frameId != 0)
     {
+        InterlockedExchange64(&m_DwmBeginTime, (LONG64)KeQueryInterruptTime());
         InterlockedExchange(&m_DwmFrameBegun, (LONG)frameId);
     }
 }
