@@ -618,13 +618,14 @@ impl MappedTexture {
         self.row_pitch
     }
 
-    /// Mapped bytes for the full texture (last row unpadded), or `None` when
-    /// the pitch is narrower than a row or the span overflows.
-    pub(crate) fn as_bytes(&self) -> Option<&[u8]> {
+    /// Mapped bytes for the full texture (last row unpadded) at `bpp` bytes
+    /// per pixel, or `None` when the pitch is narrower than a row or the span
+    /// overflows.
+    pub(crate) fn as_bytes_bpp(&self, bpp: usize) -> Option<&[u8]> {
         if self.height == 0 {
             return Some(&[]);
         }
-        let row = (self.width as usize).checked_mul(4)?;
+        let row = (self.width as usize).checked_mul(bpp)?;
         let pitch = self.row_pitch as usize;
         if row > pitch {
             return None;
@@ -635,6 +636,11 @@ impl MappedTexture {
         // SAFETY: `data` is the Map'd pointer for `height` rows of `pitch`
         // bytes and `len` spans at most that range.
         Some(unsafe { core::slice::from_raw_parts(self.data, len) })
+    }
+
+    /// Mapped bytes for the full 32-bpp texture (last row unpadded).
+    pub(crate) fn as_bytes(&self) -> Option<&[u8]> {
+        self.as_bytes_bpp(4)
     }
 
     /// Pointer to pixel `(x, y)` when inside the texture and mapped span.

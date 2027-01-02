@@ -570,11 +570,12 @@ fn cap_dirty_region(
 /// Byte spans for reading `region` out of a full `width`x`height` 32-bit
 /// source (pitch `pitch`) and writing it into a full row-bytes destination.
 /// Returns (dst_off, dst_end, src_off, src_end).
-fn subrect_span(
+fn subrect_span_bpp(
     row_bytes: usize,
     pitch: usize,
     width: usize,
     height: usize,
+    src_bpp: usize,
     region: crate::fb::PresentRegion,
 ) -> Option<(usize, usize, usize, usize)> {
     if region.x0 < 0 || region.y0 < 0 || region.x1 < 0 || region.y1 < 0 {
@@ -587,20 +588,32 @@ fn subrect_span(
     if w == 0 || h == 0 || x.checked_add(w)? > width || y.checked_add(h)? > height {
         return None;
     }
-    let sub_row = w.checked_mul(4)?;
-    if sub_row > row_bytes || sub_row > pitch {
+    let dst_sub_row = w.checked_mul(4)?;
+    let src_sub_row = w.checked_mul(src_bpp)?;
+    if dst_sub_row > row_bytes || src_sub_row > pitch {
         return None;
     }
     let dst_off = y.checked_mul(row_bytes)?.checked_add(x.checked_mul(4)?)?;
-    let dst_len = (h - 1).checked_mul(row_bytes)?.checked_add(sub_row)?;
-    let src_off = y.checked_mul(pitch)?.checked_add(x.checked_mul(4)?)?;
-    let src_len = (h - 1).checked_mul(pitch)?.checked_add(sub_row)?;
+    let dst_len = (h - 1).checked_mul(row_bytes)?.checked_add(dst_sub_row)?;
+    let src_off = y.checked_mul(pitch)?.checked_add(x.checked_mul(src_bpp)?)?;
+    let src_len = (h - 1).checked_mul(pitch)?.checked_add(src_sub_row)?;
     Some((
         dst_off,
         dst_off.checked_add(dst_len)?,
         src_off,
         src_off.checked_add(src_len)?,
     ))
+}
+
+#[cfg(test)]
+fn subrect_span(
+    row_bytes: usize,
+    pitch: usize,
+    width: usize,
+    height: usize,
+    region: crate::fb::PresentRegion,
+) -> Option<(usize, usize, usize, usize)> {
+    subrect_span_bpp(row_bytes, pitch, width, height, 4, region)
 }
 
 /// One coherent virgl 3D allocation for blt sources (see `vgpuBltSource`); 0 on
@@ -1129,7 +1142,9 @@ pub unsafe extern "C" fn vgpuBltSource(
         }
     }
     if succeeded(hr) && !dst_ptr.is_null() {
-        if crate::tearcheck::tearcheck_enabled() {
+        if matches!(format, PixelFormat::Rgba8 | PixelFormat::Bgra8)
+            && crate::tearcheck::tearcheck_enabled()
+        {
             if let Some(px) = mapped.pixel_ptr(readback_region.x0 as u32, readback_region.y0 as u32) {
                 // SAFETY: px is the top-left of the readback box in the mapped
                 // buffer; tearcheck reads only that box with the mapped pitch.
@@ -1151,26 +1166,53 @@ pub unsafe extern "C" fn vgpuBltSource(
         // pass everywhere else.
         let two_pass = swizzle && crate::simd::gpu_memory_uncached();
         if let Some(row_bytes) = (d.Width as usize).checked_mul(4) {
-            if let (Some(total), Some(src_bytes)) =
-                (row_bytes.checked_mul(height), mapped.as_bytes())
-            {
+            if let (Some(total), Some(src_bytes)) = (
+                row_bytes.checked_mul(height),
+                mapped.as_bytes_bpp(format.bytes_per_pixel()),
+            ) {
                 // SAFETY: dst_ptr is the coherent slot mapping (persistent or
                 // held by `locked`) sized Width*Height*4 bytes by
                 // blt_coherent_alloc; `locked` is dropped after this use.
                 let dst_bytes = unsafe {
                     core::slice::from_raw_parts_mut(dst_ptr as *mut u8, total)
                 };
-                if let Some((dst_off, dst_end, src_off, src_end)) =
-                    subrect_span(row_bytes, pitch, d.Width as usize, height, readback_region)
-                {
-                    let sub_row_bytes = readback_region.width() as usize * 4;
+                if let Some((dst_off, dst_end, src_off, src_end)) = subrect_span_bpp(
+                    row_bytes,
+                    pitch,
+                    d.Width as usize,
+                    height,
+                    format.bytes_per_pixel(),
+                    readback_region,
+                ) {
+                    let sub_w = readback_region.width() as usize;
+                    let sub_row_bytes = sub_w * 4;
                     let rows = readback_region.height() as usize;
                     if let (Some(dst_sub), Some(src_sub)) = (
                         dst_bytes.get_mut(dst_off..dst_end),
                         src_bytes.get(src_off..src_end),
                     ) {
-                        if swizzle {
-                            if two_pass {
+                        match format {
+                            PixelFormat::Rgb10A2 => {
+                                crate::simd::rgb10a2_to_bgra8_rows(
+                                    dst_sub,
+                                    row_bytes,
+                                    src_sub,
+                                    pitch,
+                                    sub_w,
+                                    rows,
+                                );
+                            }
+                            PixelFormat::Rgba16F => {
+                                crate::simd::rgba16f_to_bgra8_rows(
+                                    dst_sub,
+                                    row_bytes,
+                                    src_sub,
+                                    pitch,
+                                    sub_w,
+                                    rows,
+                                );
+                            }
+                            PixelFormat::Rgba8 if swizzle && two_pass => {
                                 // Fused one-pass streaming copy + swizzle on
                                 // write-combined sources (falls back to copy then
                                 // in-place swizzle when the CPU lacks SSE4.1/AVX2).
@@ -1182,7 +1224,8 @@ pub unsafe extern "C" fn vgpuBltSource(
                                     sub_row_bytes,
                                     rows,
                                 );
-                            } else {
+                            }
+                            PixelFormat::Rgba8 => {
                                 crate::simd::swizzle_rows(
                                     dst_sub,
                                     row_bytes,
@@ -1192,15 +1235,16 @@ pub unsafe extern "C" fn vgpuBltSource(
                                     rows,
                                 );
                             }
-                        } else {
-                            crate::simd::copy_rows(
-                                dst_sub,
-                                row_bytes,
-                                src_sub,
-                                pitch,
-                                sub_row_bytes,
-                                rows,
-                            );
+                            PixelFormat::Bgra8 | PixelFormat::Other => {
+                                crate::simd::copy_rows(
+                                    dst_sub,
+                                    row_bytes,
+                                    src_sub,
+                                    pitch,
+                                    sub_row_bytes,
+                                    rows,
+                                );
+                            }
                         }
                     }
                 }
@@ -1459,6 +1503,20 @@ mod tests {
         assert!(subrect_span(40, 48, 10, 6, crate::fb::PresentRegion { x0: 8, y0: 0, x1: 11, y1: 1 }).is_none());
         assert!(subrect_span(40, 48, 10, 6, crate::fb::PresentRegion { x0: 0, y0: 5, x1: 2, y1: 7 }).is_none());
         assert!(subrect_span(40, 48, 10, 6, crate::fb::PresentRegion { x0: -1, y0: 0, x1: 2, y1: 2 }).is_none());
+    }
+
+    #[test]
+    fn subrect_span_bpp_handles_rgba16f_8bpp() {
+        let full = crate::fb::PresentRegion { x0: 0, y0: 0, x1: 10, y1: 6 };
+        let (dst_off, dst_end, src_off, src_end) =
+            subrect_span_bpp(40, 96, 10, 6, 8, full).unwrap();
+        assert_eq!((dst_off, dst_end), (0, 240));
+        // 5 * 96 + 10 * 8 = 560 bytes (fits 8bpp mapping, exceeds 4bpp mapping 520)
+        assert_eq!((src_off, src_end), (0, 560));
+        let len_8bpp = 5 * 96 + 10 * 8;
+        let len_4bpp = 5 * 96 + 10 * 4;
+        assert!(src_end <= len_8bpp);
+        assert!(src_end > len_4bpp);
     }
 
     #[test]
